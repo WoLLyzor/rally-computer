@@ -8,7 +8,9 @@ import { mountNavigator } from './ui/navigator.js';
 import { mountMap, mapGraph, loadMap, resetMap } from './ui/map.js';
 import { parseText, reparse } from './core/parser.js';
 import { runChecks, computeLegs, assignSections, normalizeInstruction, fmtTod, zoneEdge } from './core/instruction.js';
-import { extractPages, buildDigest } from './core/extract.js';
+import { buildDigest } from './core/extract.js';
+import { createReader } from './app/reader.js';
+import { savePages, loadPages, takeShared } from './app/pagestore.js';
 import { store, loadSettings, saveSettings } from './app/store.js';
 import { RallyClock } from './app/clock.js';
 import { Voice } from './app/voice.js';
@@ -16,17 +18,17 @@ import { LiveLoop } from './app/live.js';
 import { segmentTable, buildSchedule } from './core/timing.js';
 import { LOCK_V } from './core/routelock.js';
 import { renderTimes } from './ui/times.js';
-import { prepareImage } from './app/image.js';
 import { RaceBox } from './sensors/racebox.js';
 import { TabletGps, listenButtons } from './sensors/gps.js';
 import { RichtaListener } from './app/listen.js';
 import { GLOSSARY, HINTS } from './app/glossary.js';
+import { distWords } from './app/coach.js';
 
 const app = document.getElementById('app');
 const S = {
   settings: loadSettings(),
   route: store.get('route', null),          // { instructions, pageRowCounts, extraFlags, source, savedAt }
-  pages: [],                                 // photos for the verify screen (memory only)
+  pages: [],                                 // the instruction pages, for the verify screen's photo crops
   status: { racebox: 'off', obd: 'off', gps: 'off', lastKey: '' },
   view: null, timer: null,
 };
@@ -299,7 +301,7 @@ function showHome() {
   const legs = n ? computeLegs(S.route.instructions).length : 0;
   app.append(h('div', { class: 'home' },
     h('h1', {}, 'Rally computer'),
-    h('div', { class: 'muted' }, `Car ${S.settings.carNumber} · start ${fmtTod(clockStart())} · ${S.settings.profile === 'cloud' ? 'cloud reading' : 'offline'} · timing in ${S.settings.timingUnit === 'cent' ? 'cents' : 'seconds'}`),
+    h('div', { class: 'muted' }, `Car ${S.settings.carNumber} · start ${fmtTod(clockStart())} · ${S.settings.profile === 'cloud' ? 'cloud reading' : 'reading on the tablet'} · timing in ${S.settings.timingUnit === 'cent' ? 'cents' : 'seconds'}`),
     step('1 · Read the instructions', n ? `${n} instructions in ${legs} legs` : 'Photograph or type them', 'Read', '#scan'),
     step('2 · Driver verifies', n ? `${v} of ${n} verified` : '—', 'Verify', '#verify', !n),
     step('3 · Clock', `Tap exactly as the master clock rolls over a minute · ${c}`, 'Sync now', null, false, () => { clock.syncToMinute(); store.set('clock', clock.save()); route(); }),
@@ -322,46 +324,33 @@ function clockStart() { const [hh, mm, ss] = S.settings.baseStart.split(':').map
 function showScan() {
   app.append(topbar('Read instructions'));
   const box = h('div', {}); app.append(box);
+  keepAwake();   // a sleeping screen pauses the reading
+  const reader = createReader({ settings: () => S.settings, onPage: (e) => S.view?.page?.(e) });
+  const status = () => ({
+    cloud: { tone: 'watch', text: 'Cloud reading (only with the rallymaster’s written OK): each page is read as it comes in, about $0.13 a page.' },
+    nokey: { tone: 'watch', text: 'Cloud reading is on, but there’s no API key: add it in Settings, or switch to on-tablet reading there.' },
+    tablet: { tone: 'info', text: 'On-tablet reading: each page is read on the tablet as it comes in. The first time, it downloads its reader (about 7 MB). Every row is checked on the next screen.' },
+  })[reader.mode()];
   S.view = mountScan(box, {
-    profile: S.settings.profile,
-    onPagesChanged: (pages) => { S.pages = pages; },
+    status, restore: loadPages, takeShared,
+    onPagesChanged: (pages) => { S.pages = pages; savePages(pages); reader.sync(pages); },
     onPasteText: (text) => {
       const list = parseText(text);
       const digest = list.standing.length ? { ...buildDigest([]), special_instructions: list.standing } : null;
       setRoute(list, { source: 'typed', pageRowCounts: null, extraFlags: [], digest, pageKinds: null });
       location.hash = '#verify';
     },
-    onExtract: async (pages) => {
-      S.pages = pages;
-      if (S.settings.profile !== 'cloud') { alert('Offline photo reading is not in this version. Use "Type or paste instructions", or switch to cloud reading in Settings (only with the rallymaster\'s written OK).'); return; }
-      if (!S.settings.apiKey) { alert('Add your Claude API key in Settings first.'); return; }
+    onFinish: async (pages) => {
+      if (reader.mode() === 'nokey') { alert('Add your Claude API key in Settings first, or switch to on-tablet reading there.'); return; }
       try {
-        const { default: Anthropic } = await import('../vendor/anthropic-sdk.mjs');
-        const client = new Anthropic({ apiKey: S.settings.apiKey, dangerouslyAllowBrowser: true, maxRetries: 6 });
-        // Each finished pass is saved as it arrives, keyed by the photo, so a reload or a second tap
-        // only reads what is still missing.
-        const fp = (p) => `${p.file?.name}|${p.file?.size}|${p.file?.lastModified}`;
-        const saved = store.get('scan', {}) || {};
-        const keep = {}, cached = {};
-        for (const p of pages) { keep[fp(p)] = saved[fp(p)] || {}; cached[p.page] = keep[fp(p)]; }
-        const complete = (c) => c.A?.data && (c.A.data.page_kind === 'other' || (c.A.data.page_kind === 'general' ? c.G?.data : c.B?.data));
-        const prepared = [];
-        for (const p of pages) prepared.push({ page: p.page, image: complete(cached[p.page]) ? null : () => prepareImage(p.file) });
-        keepAwake();   // a sleeping screen can pause the reading
-        const res = await extractPages(client, prepared, { modelA: S.settings.modelA, modelB: S.settings.modelB, cached,
-          onProgress: (e) => S.view?.progress?.(e),
-          onResult: (page, pass, r) => {
-            const k = fp(pages.find((p) => p.page === page));
-            (keep[k] ||= {})[pass] = { data: r.data, usage: r.usage };
-            store.set('scan', keep);
-          } });
-        S.view?.finished?.({ failedPages: res.failedPages, pageKinds: res.pageKinds });
-        if (!res.instructions.length) { alert(res.digest.pages.length ? 'Only general-instruction pages were read: no route instructions yet.' : 'No instructions could be read. Check the photos and try again.'); if (!res.digest.pages.length) return; }
-        setRoute(res.instructions, { source: 'cloud', pageRowCounts: res.pageRowCounts, extraFlags: res.pageFlags, usage: res.usage, digest: res.digest, pageKinds: res.pageKinds });
-        if (res.digest.timing_unit === 'hundredths' && S.settings.timingUnit !== 'cent'
+        const res = await reader.finish(pages);
+        const general = Object.values(res.pageKinds || {}).filter((k) => k === 'general').length;
+        if (!res.instructions.length) { alert(general ? 'Only general-instruction pages were read: no route instructions yet.' : 'No instructions could be read. Check the pages and try again.'); return; }
+        setRoute(res.instructions, { source: res.source, pageRowCounts: res.pageRowCounts, extraFlags: res.pageFlags, usage: res.usage, digest: res.digest, pageKinds: res.pageKinds });
+        if (res.digest?.timing_unit === 'hundredths' && S.settings.timingUnit !== 'cent'
           && confirm('The general instructions score in hundredths of a minute. Show times in hundredths?')) { S.settings = { ...S.settings, timingUnit: 'cent' }; saveSettings(S.settings); }
-        if (res.failedPages.length && !confirm(`Page${res.failedPages.length > 1 ? 's' : ''} ${res.failedPages.join(', ')} could not be fully read. Check the ${res.instructions.length} instructions read so far? (Cancel stays here so you can read those pages again.)`)) return;
-        if (res.instructions.length) location.hash = '#verify';
+        if (res.failedPages.length && !confirm(`Page${res.failedPages.length > 1 ? 's' : ''} ${res.failedPages.join(', ')} could not be fully read. Check the ${res.instructions.length} instructions read so far? (Cancel stays here so you can retake those pages.)`)) return;
+        location.hash = '#verify';
       } catch (e) { alert(`Reading failed: ${e.message}`); }
     },
   });
@@ -506,10 +495,14 @@ function showDrive() {
     sb.ico.textContent = ins ? actionIcon(ins) : '';
     sb.what.textContent = ins ? actionSummary(ins) : nx?.text ?? 'No more instructions';
     sb.dist.textContent = nx?.to_mi != null ? `${fmtOm(Math.max(0, nx.to_mi))} mi` : '';
-    // Off the route: the way back instead of the next step.
+    // Off the route: the step to get back to and the way there instead of the next step, in the warning colour
+    // (the way back's colour on the map).
+    stepBar.classList.toggle('sb-offroute', !!st.off_route);
     if (st.off_route) {
+      sb.n.textContent = st.off_route.n != null ? `#${st.off_route.n}` : '#--';
+      sb.ico.textContent = '⚠';
       sb.what.textContent = `OFF THE ROUTE · back to ${st.off_route.n != null ? `#${st.off_route.n}` : 'where you left it'}${st.back?.mph ? ` · drive ${Math.round(st.back.mph)} mph` : st.back?.late ? ' · late: drive the CAST, safely' : ''}`;
-      sb.dist.textContent = st.back ? `${fmtOm(st.back.left_m / 1609.344)} mi` : '';
+      sb.dist.textContent = st.back ? distWords(st.back.left_m / 1609.344) : '';
     }
   }
   grid.append(stepBar, dEl, nEl); app.append(grid);
@@ -756,8 +749,10 @@ function showHelp() {
       [b('Richta, on the phone:'), ' unregister any old event, register this one with your car number, run its Sound Check. Volume up, phone Bluetooth off so the beep plays out loud.'],
       [b('RaceBox:'), ' switch it on. Settings → Sensors → Connect RaceBox, or later the Connect RaceBox button at the top of the Drive screen.']]),
     sec('5 · Getting the instructions into the app (as soon as you get them)', [
-      [b('Type them:'), ' Home → Read → “Type or paste instructions”. One instruction per line, as printed: number, mileage, then the words, e.g. “12 4.35 R at T onto Smith Rd”. No mileage printed? Leave it out: “13 R onto Oak St”. Then Use this text.'],
-      [b('Or photograph them,'), ' only with the rallymaster’s written OK: it needs internet and your API key (Settings → Reading profile → Cloud reading). Read → Pick from files → select every page → Read pages. About 3 minutes for 22 pages.'],
+      [b('Scan them:'), ' Home → Read → 📷 Scan pages. The camera stays open: hold the tablet over each page and tap the big button once per page, then Done. A blurry, dark or cut-off shot asks to be taken again. Each page is read while you shoot the next. Use Wi-Fi (the hotspot): the first time, the reader downloads (about 7 MB).'],
+      [b('Or bring them in:'), ' Read → Pick photos or PDF and select every page at once; or, in Gallery, My Files or Drive, select the pages and Share → Rally Computer. A PDF with real text (one the rallymaster emails) is read exactly.'],
+      [b('Who reads them:'), ' Settings → Reading profile. On the tablet: no cloud, no cost, a little slower and less sure (unsure lines go first in Verify). Cloud: Claude reads them, more accurate, about 3 minutes for 22 pages; it needs your API key and the rallymaster’s written OK.'],
+      [b('Or type them:'), ' Read → “Type or paste instructions”. One instruction per line, as printed: number, mileage, then the words, e.g. “12 4.35 R at T onto Smith Rd”. No mileage printed? Leave it out: “13 R onto Oak St”. Then Use this text.'],
       [b('The driver checks every line'), ' (Home → Verify) against the paper. Under each line is what it means in plain English. Fix anything that doesn’t match, then Done. Watch the CAST speeds (CAST = the average speed to drive), the mileages, and that each restart line reads “Restart…”.'],
       [b('Time table'), ' (Home): each segment’s times. A total that looks wrong (say 20 minutes for 3 miles) means a misread line: fix it. Print it if you can; it’s the paper backup.'],
       [b('From the general instructions (GIs), in Settings → Rally:'), ' timing unit (seconds or hundredths), the largest time allowance (9:30 or 19:30). Keep “Timing carries on from the restart”.']]),
@@ -808,7 +803,7 @@ function showHelp() {
       [b('Rally:'), ' car number, “Car 0 starts at”, the default speed limit, timing unit, largest time allowance, and what a Richta control does (keep “carries on”).'],
       [b('Voice:'), ' speed, which voice, Test voice.'],
       [b('Screen:'), ' colours, and Simple or All controls.'],
-      [b('Reading profile:'), ' Offline (type the instructions) or Cloud (photographs, only with the rallymaster’s written OK).'],
+      [b('Reading profile:'), ' On the tablet (photos and PDFs read on the tablet, no cloud) or Cloud (Claude reads them; only with the rallymaster’s written OK).'],
       [b('Sensors:'), ' RaceBox and the tablet’s GPS. Home → Device check tests Bluetooth, location, battery and the voice.']]),
     sec('14 · Glossary: rally words', GLOSSARY.map(([t, d]) => [b(t), ` ${d}`])),
     sec('15 · Hints', HINTS.map(([t, d]) => [b(t), ` ${d}`]))));
@@ -840,6 +835,8 @@ function route() {
 navigator.storage?.persist?.().catch(() => {});
 window.addEventListener('hashchange', route);
 route();
+// The kept instruction pages, so the Verify screen still shows each row's photo after a reload.
+loadPages().then((ps) => { if (!S.pages.length && ps.length) S.pages = ps.map((p, i) => ({ ...p, page: i + 1, url: URL.createObjectURL(p.file) })); });
 
 // Resume straight into driving after a crash or restart mid-rally (A9).
 if (store.get('live', null)?.started && location.hash !== '#drive') { location.hash = '#drive'; }

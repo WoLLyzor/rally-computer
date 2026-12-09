@@ -1,6 +1,6 @@
 // The navigator's coach: what to do right now, in plain words, from the live state. A headline (what to
 // tell the driver, or what to tap) and one line of speed and time advice.
-// coach(state, { rows, startTod }) -> { title, text, tone: 'info' | 'watch' | 'good', act }
+// coach(state, { rows, startTod, theme }) -> { title, text, tone: 'info' | 'watch' | 'good', act }
 // act: the button that matters now ('start', 'richta', 'back') so the screen can point at it.
 import { explain } from '../core/explain.js';
 import { fmtTod } from '../core/instruction.js';
@@ -15,6 +15,9 @@ const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
 const say = (ins) => (explain(ins).text || ins.text || '').replace(/\s+/g, ' ').trim().replace(/\.$/, '');
 // Coming back the other way, the turn is on the other side.
 const BACK = { L: 'turn RIGHT', R: 'turn LEFT', BL: 'bear RIGHT', BR: 'bear LEFT', S: 'go straight' };
+// The map draws the way back dashed in the warning colour (css/app.css --watch): orange in these themes, yellow in
+// the others. Where you've been is the dotted line.
+const BACK_INK = { day: 'orange', bridge: 'orange' };
 
 // "Speed up to 44 (now 42). 4 s late." Close to a turn: "Slow down for the turn."
 export function paceLine(st, { turnSoon = false } = {}) {
@@ -60,11 +63,11 @@ export function coach(st, ctx = {}) {
   }
   if (a?.kind === 'offroute') {
     const bk = st.back, to = st.off_route?.n != null ? `#${st.off_route.n}` : 'where you left the route';
-    const how = bk ? `${(bk.left_m / 1609.344).toFixed(1)} mi back to ${to} (the blue line on the map). ${bk.mph ? `Drive ${Math.round(bk.mph)} mph to be there on time.` : 'You’re late already: drive the CAST, safely.'}`
+    const how = bk ? `${distWords(bk.left_m / 1609.344)} back to ${to} (the dashed ${BACK_INK[ctx.theme] ?? 'yellow'} line on the map). ${bk.mph ? `Drive ${Math.round(bk.mph)} mph to be there on time.` : 'You’re late already: drive the CAST, safely.'}`
       : 'Tap GET ME BACK for the way back and the speed.';
     return { title: 'Off the route', tone: 'watch', act: 'back', text: `${how} The app picks up again as you rejoin the route.` };
   }
-  if (a?.kind === 'offcourse') return { title: 'Off course', tone: 'watch', act: 'back', text: 'Go back the way you came (the green line on the map) to where you left the route. Tap BACK ON ROUTE when you’re there.' };
+  if (a?.kind === 'offcourse') return { title: 'Off course', tone: 'watch', act: 'back', text: 'Go back the way you came (the dotted line on the map) to where you left the route. Tap BACK ON ROUTE when you’re there.' };
   if (a?.kind === 'recovering') return { title: 'The app was paused', tone: 'watch', act: null, text: 'It fixes the distance by itself at the next turn. To fix it now: tap the line you’re passing in the list, then WE’RE HERE.' };
   if (a?.kind === 'calibration') return { title: 'Odometer check looks wrong', tone: 'watch', act: null, text: 'If its end was set at the wrong place, tap UNDO.' };
   if (a?.kind === 'gps_lost') return { title: 'No GPS signal', tone: 'watch', act: null, text: 'Distance is being estimated. Check that the RaceBox is on and connected (top bar: Connect RaceBox).' };

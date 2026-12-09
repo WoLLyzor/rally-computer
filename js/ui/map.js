@@ -142,7 +142,9 @@ export function mountMap(container) {
     // shows the next instruction (with some road beyond it), at least 20 s of driving and 200 m, at most 2.5 km.
     const cx = W / 2, cy = H * 0.68;
     const toNext = st?.next?.to_mi != null && st.next.to_mi > 0 ? st.next.to_mi * 1609.344 : null;
-    const ahead = Math.min(2500, Math.max(200, v * 20, toNext !== null ? toNext * 1.25 + 50 : 0));
+    // Off the route the way back matters, not the next step: all of it in view, even straight behind the car.
+    const back = st?.off_route && st.back ? st.back.left_m * 2.6 + 60 : null;
+    const ahead = Math.min(2500, Math.max(200, v * 20, back ?? (toNext !== null ? toNext * 1.25 + 50 : 0)));
     const want = Math.max(0.6, ahead / cy * bias);
     mpp = mpp === null || force ? want : mpp + (want - mpp) * ease(0.6);
     // The car: the last fix, carried on along the heading for the time since it (at most 1.2 s), then eased.
@@ -181,10 +183,22 @@ export function mountMap(container) {
       for (const rd of vis) if (roadKeys(rd).includes(ontoKey)) { path(rd); any = true; }
       if (any) { ctx.strokeStyle = INK.onto; ctx.lineWidth = 9 * k; ctx.globalAlpha = 0.85; ctx.stroke(); ctx.globalAlpha = 1; }
     }
+    // Where you've been: the 1 s track (the last 2 hours) as a thin grey dotted trail (each point converted once),
+    // under the route and its turn numbers.
+    const tr = live.track || [];
+    if (trackXY.src !== tr || tr.length < trackXY.n) trackXY = { src: tr, n: 0, xy: [] };
+    for (; trackXY.n < tr.length; trackXY.n++) trackXY.xy.push(MAP.toLocal(tr[trackXY.n][1], tr[trackXY.n][2]));
+    if (trackXY.xy.length > 1) {
+      ctx.beginPath();
+      const from = Math.max(0, trackXY.xy.length - 7200);
+      for (let j = from; j < trackXY.xy.length; j++) { const [x, y] = trackXY.xy[j]; if (j === from) ctx.moveTo(sx(x, y), sy(x, y)); else ctx.lineTo(sx(x, y), sy(x, y)); }
+      ctx.lineTo(cx, cy);
+      ctx.strokeStyle = INK.trail; ctx.lineWidth = 4; ctx.globalAlpha = 0.85; ctx.setLineDash([1, 8]); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
+    }
     // The route ahead: the app's best guess from the instructions, about once a second, with how sure it
     // is. Dashed under 60%, not drawn under 30%; each turn marker carries the chance the line is right to it.
     // The route locked at import: the whole of it in pink (what's behind the car fainter), and off the route the
-    // way back in blue. It replaces the guess below.
+    // way back dashed in the warning colour (coach.js names it). It replaces the guess below.
     if (live.lockLL) {
       if (lockXY?.ll !== live.lockLL) lockXY = { ll: live.lockLL, xy: live.lockLL.map(([la, lo]) => MAP.toLocal(la, lo)) };
       const cum = live.tracker?.cum, sCar = live.tracker?.s ?? null, xy = lockXY.xy;
@@ -204,6 +218,13 @@ export function mountMap(container) {
         ctx.strokeStyle = INK.route; ctx.lineWidth = 9 * k + 2; ctx.globalAlpha = 1; ctx.stroke();
         chevrons(ctx, pts, 70, Math.max(5, 5 * k), INK.bg);
       }
+      // The way back, under the turn numbers so the one it leads to stays readable.
+      const rc = live.recovery;
+      if (live.offRoute && rc?.ll?.length > 1) {
+        ctx.beginPath();
+        rc.ll.forEach(([la, lo], i) => { const [x, y] = MAP.toLocal(la, lo); if (i) ctx.lineTo(sx(x, y), sy(x, y)); else ctx.moveTo(sx(x, y), sy(x, y)); });
+        ctx.strokeStyle = INK.bridge; ctx.lineWidth = 8 * k + 2; ctx.globalAlpha = 0.95; ctx.setLineDash([18, 10]); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;   // amber: not the next turn's blue
+      }
       // The next turns on it, numbered.
       let shown = 0;
       for (const t of live.lockTurns || []) {
@@ -214,12 +235,6 @@ export function mountMap(container) {
         ctx.lineWidth = 3; ctx.strokeStyle = INK.bg; ctx.stroke();
         ctx.font = '800 14px system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = INK.bg;
         ctx.fillText(String(t.n), X, Y + 0.5);
-      }
-      const rc = live.recovery;
-      if (live.offRoute && rc?.ll?.length > 1) {
-        ctx.beginPath();
-        rc.ll.forEach(([la, lo], i) => { const [x, y] = MAP.toLocal(la, lo); if (i) ctx.lineTo(sx(x, y), sy(x, y)); else ctx.moveTo(sx(x, y), sy(x, y)); });
-        ctx.strokeStyle = INK.bridge; ctx.lineWidth = 8 * k + 2; ctx.globalAlpha = 0.95; ctx.setLineDash([18, 10]); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;   // amber: not the next turn's blue
       }
       guess.hidden = true; proj = null;
     } else if (GRAPH && projectRoute && live.started && st?.D != null && (force || now - projAt > 1000)) {
@@ -250,17 +265,6 @@ export function mountMap(container) {
       }
     } else guess.hidden = true;
     if (live.started && GRAPH && !live.lockLL) { try { checkOffRoute(x0, y0, v, now, st ?? {}, live); } catch (e) { console.warn('off-route check', e); } }   // locked: the tracker says
-    // Where you've been: the 1 s track (the last 2 hours) as a thin grey dotted trail (each point converted once).
-    const tr = live.track || [];
-    if (trackXY.src !== tr || tr.length < trackXY.n) trackXY = { src: tr, n: 0, xy: [] };
-    for (; trackXY.n < tr.length; trackXY.n++) trackXY.xy.push(MAP.toLocal(tr[trackXY.n][1], tr[trackXY.n][2]));
-    if (trackXY.xy.length > 1) {
-      ctx.beginPath();
-      const from = Math.max(0, trackXY.xy.length - 7200);
-      for (let j = from; j < trackXY.xy.length; j++) { const [x, y] = trackXY.xy[j]; if (j === from) ctx.moveTo(sx(x, y), sy(x, y)); else ctx.lineTo(sx(x, y), sy(x, y)); }
-      ctx.lineTo(cx, cy);
-      ctx.strokeStyle = INK.trail; ctx.lineWidth = 4; ctx.globalAlpha = 0.85; ctx.setLineDash([1, 8]); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
-    }
     labels(ctx, vis, sx, sy, W, H, mpp, ontoKey);
     // Covered bridges.
     for (const b of MAP.bridges) {

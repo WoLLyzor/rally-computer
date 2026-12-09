@@ -329,7 +329,7 @@ export function mountNavigator(container, { instructions = [], table = [], unit 
     E.resync.textContent = hh.last_resync ? 'resync ' + hh.last_resync : '';
     markCurrent(l.next ? l.next.n : null);
     // The coach line, and the button it points at.
-    const c = coach(l, { rows: ins, startTod });
+    const c = coach(l, { rows: ins, startTod, theme: document.documentElement.dataset.theme });
     if (E.coachTitle.textContent !== c.title) {
       E.coachTitle.textContent = c.title;
       const ck = c.title.replace(/[\d:.]+/g, '#');   // countdowns change every second: journal a new message, not a new number

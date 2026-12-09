@@ -1,7 +1,8 @@
 // Offline cache (A7: full function in airplane mode after the study period). Cache-first for the app's
 // own files; anything cross-origin (the Claude API during the study period) goes to the network.
-const VERSION = '2a13094986a9';   // tools/build_precache.mjs writes a content hash here
+const VERSION = '0de54f37fd2e';   // tools/build_precache.mjs writes a content hash here
 const CACHE = `rally-${VERSION}`;
+const OLD_APP = /^rally-[0-9a-f]{12}$/;   // an earlier version's app files (not the map area, kept pages or shared files)
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
@@ -14,14 +15,29 @@ self.addEventListener('install', (event) => {
 
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
-    for (const key of await caches.keys()) if (key !== CACHE && key.startsWith('rally-')) await caches.delete(key);
+    for (const key of await caches.keys()) if (key !== CACHE && OLD_APP.test(key)) await caches.delete(key);
     await self.clients.claim();
   })());
 });
 
+// Pages shared in from Gallery, My Files or Drive (manifest share_target): kept until the Read screen takes
+// them (app/pagestore.js takeShared), then the app opens there.
+async function shared(request) {
+  const form = await request.formData(), c = await caches.open('rally-shared'), t = Date.now();
+  let i = 0;
+  for (const f of form.getAll('pages')) {
+    if (!f || typeof f === 'string' || !f.size) continue;
+    await c.put(`shared/${t}-${i++}`, new Response(f, { headers: { 'Content-Type': f.type || 'application/octet-stream',
+      'X-Name': encodeURIComponent(f.name || `shared-${i}`), 'X-Modified': String(f.lastModified || t) } }));
+  }
+  return Response.redirect(new URL('index.html#scan', self.registration.scope).href, 303);
+}
+
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
-  if (event.request.method !== 'GET' || url.origin !== self.location.origin) return;
+  if (url.origin !== self.location.origin) return;
+  if (event.request.method === 'POST' && url.pathname.endsWith('/share-target')) { event.respondWith(shared(event.request)); return; }
+  if (event.request.method !== 'GET') return;
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);
     const hit = await cache.match(event.request, { ignoreSearch: true });

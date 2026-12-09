@@ -341,6 +341,11 @@ const HEADER_RE = /^\s*(?:NO\.?|#|NUM|INST|INSTRUCTION|OM|MILEAGE|MILES|ROUTE\s+
 // numbered sequence: `A. Turn left at each "FOX"`, `SI 2: CAST 30 at every "SCHOOL"`. Letters that are
 // directions or intersections (L R S U T Y) and compass points are not labels.
 const STANDING_RE = /^\s*(?:([A-HJKMPQVXZ])[.)]|S\.?I\.?\s*-?\s*(\d{1,2})[.:)]?|SPECIAL\s+INSTRUCTION\s+(\d{1,2})[.:)]?)\s+(\S.*)$/i;
+// The start of a standing instruction on this line: { label, text } or null.
+export function standingStart(line) {
+  const st = line.match(STANDING_RE);
+  return st ? { label: (st[1] || `SI ${st[2] || st[3]}`).toUpperCase(), text: st[4].trim() } : null;
+}
 
 // Parse a block of text (pasted or OCR'd). Lines that don't start a new numbered row continue the
 // previous one. Standing (lettered/special) instructions are returned on the array as `.standing`.

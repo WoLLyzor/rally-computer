@@ -220,6 +220,9 @@
 .stepbar[data-zone=timed]{border-left-color:var(--good);border-bottom-color:var(--good)}
 .stepbar[data-zone=transit]{border-left-color:var(--muted);border-bottom-color:var(--muted)}
 .stepbar[data-zone=rest]{border-left-color:var(--watch);border-bottom-color:var(--watch)}
+/* Off the route: the step to get back to, in the warning colour like the way back on the map. */
+.stepbar.sb-offroute{border-left-color:var(--watch);border-bottom-color:var(--watch)}
+.stepbar.sb-offroute .sb-n,.stepbar.sb-offroute .sb-do,.stepbar.sb-offroute .sb-dist{color:var(--watch)}
 /* ---- drag handles ---- */
 .drive>.rz,.dvpane>.rz,.nv-cols>.rz{position:relative;z-index:6;display:flex;align-items:center;justify-content:center;overflow:visible;cursor:col-resize;touch-action:none;user-select:none}
 .rz-grip{background:var(--muted);border-radius:3px;opacity:.75;pointer-events:none}

@@ -59,7 +59,7 @@ export function mountSettings(container, opts) {
       h('h1', null, 'Settings'),
       h('div', { class: 'panel' },
         h('h2', null, 'Reading profile'),
-        seg('profile', [['offline', 'Offline reading'], ['cloud', 'Cloud reading']]),
+        seg('profile', [['offline', 'On the tablet'], ['cloud', 'Cloud (Claude)']]),
         settings.profile === 'cloud' ? h('div', { class: 'flag watch', style: { marginTop: '10px' } }, "Use only with the rallymaster's written OK.") : null,
         settings.profile === 'cloud' ? h('div', null,
           h('label', null, 'API key'),
