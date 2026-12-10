@@ -131,3 +131,9 @@ export function aidsBan(digest) {
   for (const r of [...(digest?.rules || []), ...(digest?.special_instructions || [])]) if (BAN.test(r.text || '')) return { banned: true, text: r.text };
   return { banned: false, text: null };
 }
+
+// The same check on the tablet's own reading of a rules page (plain text), sentence by sentence.
+export function banInText(text) {
+  for (const t of String(text || '').replace(/\s+/g, ' ').split(/(?<=[.;!?])\s+/)) if (BAN.test(t)) return { banned: true, text: t.trim() };
+  return { banned: false, text: null };
+}

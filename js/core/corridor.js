@@ -5,16 +5,18 @@
 // once (tiledoc.prepTile); every round joins them into one map with the same local origin.
 import { decodeMap } from './mapview.js';
 import { buildGraph } from './routeproj.js';
-import { findStart, startsNear, lockRoute } from './routelock.js';
+import { startsFor, lockRoute } from './routelock.js';
 import { prepTile, buildDoc, tilesNear, tileKey } from './tiledoc.js';
 
-// rows: schedule rows (timing.buildSchedule). start: { lat, lon, heading? } where the route begins: the tablet's
-// position at the start, or the GIs' start address. getTiles([[x, y], …]) -> [{ x, y, buf, schema, source }] for
+// rows: schedule rows (timing.buildSchedule). start: { lat, lon, heading?, also? } where the route begins, roughly:
+// the tablet's position at the start, the GIs' start address, a tap on the map; also: more places to look around
+// (the GIs' address when the tablet's position is the start). The start is searched for within startR of each. getTiles([[x, y], …]) -> [{ x, y, buf, schema, source }] for
 // the tiles it could get (the caller fetches, caches and falls back). prepared: Map "x/y" -> prepared tile (kept
 // between calls). Returns { doc, map, graph, lock, rounds, tiles, failed, error? }.
 export async function lockCorridor({ rows, start, getTiles, pins = null, attribution = null, prepared = new Map(),
-  startM = 2500, bufferM = 1000, aheadM = 3000, startR = 300, maxRounds = 40, maxTiles = 2500, onProgress = () => {} }) {
-  const origin = [start.lat, start.lon], want = new Set(tilesNear(start.lat, start.lon, startM)), failed = new Set();
+  startM = 2500, bufferM = 1000, aheadM = 3000, startR = 1500, maxRounds = 40, maxTiles = 2500, onProgress = () => {} }) {
+  const anchors = [start, ...(start.also || [])].filter((a) => Number.isFinite(a?.lat) && Number.isFinite(a?.lon));
+  const origin = [start.lat, start.lon], want = new Set(anchors.flatMap((a) => tilesNear(a.lat, a.lon, startM))), failed = new Set();
   let out = null, round = 0;
   while (round < maxRounds) {
     let missing = [...want].filter((k) => !prepared.has(k) && !failed.has(k));
@@ -30,18 +32,17 @@ export async function lockCorridor({ rows, start, getTiles, pins = null, attribu
     if (!prepared.size) return { error: 'tiles', rounds: round, tiles: 0, failed: [...failed] };
     const doc = buildDoc([...prepared.values()], { origin, attribution });
     const map = decodeMap(doc), graph = buildGraph(map);
-    const [sx, sy] = map.toLocal(start.lat, start.lon), near = { x: sx, y: sy };
-    const st = findStart(graph, rows[0]?.text, near) ?? findStart(graph, rows[1]?.text, near);
-    const starts = st && Math.hypot(graph.vx[st.c.v] - sx, graph.vy[st.c.v] - sy) < 3000 ? [st] : startsNear(graph, sx, sy, startR, start.heading ?? null);
     // The map is known around a point when every tile within 150 m of it is on hand (or has nothing to give).
     const known = (x, y) => { const [a, o] = map.toLatLon(x, y); return tilesNear(a, o, 150).every((k) => prepared.has(k) || failed.has(k)); };
+    const near = anchors.map((a) => { const [x, y] = map.toLocal(a.lat, a.lon); return { x, y }; });
+    const starts = startsFor(graph, rows, near, { r: startR, headingDeg: start.heading ?? null, known: round < maxRounds ? known : null, pins });
     const lock = starts.length ? lockRoute(graph, rows, starts, { pins, known: round < maxRounds ? known : null }) : null;
     out = { doc, map, graph, lock, starts: starts.length };
     const turns = rows.filter((r) => r.action === 'turn' && r.dir && r.dir !== 'U').length;
     onProgress({ stage: 'lock', round, have: prepared.size, placed: lock ? lock.steps.filter((s) => !s.miss).length : 0, turns });
     if (round >= maxRounds || prepared.size >= maxTiles) break;
     if (!lock) {   // no road near the start yet: look wider
-      for (const k of tilesNear(start.lat, start.lon, startM * (round + 1))) want.add(k);
+      for (const a of anchors) for (const k of tilesNear(a.lat, a.lon, startM * (round + 1))) want.add(k);
       continue;
     }
     const ll = (x, y) => map.toLatLon(x, y), { pts, cum } = lock.path;

@@ -142,6 +142,7 @@ label{display:block;color:var(--muted);margin:10px 0 4px;font-size:.9rem}
 .rm-canvas:active{cursor:grabbing}
 .rm-msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;color:var(--text);font-size:1.1rem;font-weight:650}
 .rm-msg[hidden]{display:none}
+.rm-msg.rm-msg-top{align-items:flex-start;padding-top:14px;text-shadow:0 0 4px var(--mapbg,#0e1217),0 0 8px var(--mapbg,#0e1217)}   /* picking the start: the hint off the middle, where the start is marked */
 .rm-empty .rm-tools{display:none}
 .rm-tools{position:absolute;right:10px;top:10px;display:flex;flex-direction:column;gap:8px}
 .rm-btn{min-width:48px;min-height:48px;padding:0 10px;border-radius:12px;border:2px solid var(--line);background:var(--panel);color:var(--text);font:700 1.3rem system-ui,sans-serif}

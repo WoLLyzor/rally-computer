@@ -13,7 +13,16 @@ export function loadMap(url = 'map/roads.json') {
   LOADING ??= (async () => {
     const route = store.get('route', null);
     let doc = null;
-    if (route?.lock?.map === 'tiles') { try { const { loadRouteDoc } = await import('../app/tiles.js'); doc = await loadRouteDoc(route.savedAt); } catch (e) { console.warn('route map', e); } }
+    if (route?.lock?.map === 'tiles') {
+      try { const { loadRouteDoc } = await import('../app/tiles.js'); doc = await loadRouteDoc(route.savedAt); } catch (e) { console.warn('route map', e); }
+      // The covered bridges fetched after Ready (app/osmextra.js), when they came.
+      // A line fixed after Ready re-saves the route under a new id; the bridges stay, inside the map's box.
+      if (doc) try {
+        const [{ loadExtras }, { withBridges }] = await Promise.all([import('../app/osmextra.js'), import('../core/osmextra.js')]);
+        const [s, w, n, e] = doc.bbox;
+        doc = withBridges(doc, ((await loadExtras())?.bridges || []).filter(([a, o]) => a >= s && a <= n && o >= w && o <= e));
+      } catch { /* the map without them */ }
+    }
     if (!doc) { const r = await fetch(url); if (!r.ok) throw new Error(`map ${r.status}`); doc = await r.json(); }
     MAP = decodeMap(doc);
     MAP.doc = { tiles: doc.tiles ?? null, sources: doc.sources ?? null, origin: doc.origin ?? null };
@@ -34,6 +43,14 @@ export async function builtinMap(url = 'map/roads.json') {
 }
 // The route's map changed (a new lock, or more tiles on the road): the next use loads it again.
 export function resetMap() { LOADING = null; MAP = null; GRAPH = null; }
+// Covered bridges that arrived while the map is in use ([[lat, lon, name]]): drawn from the next frame on.
+export function addBridges(list) {
+  if (!MAP) return;
+  for (const [lat, lon, name] of list || []) {
+    const [x, y] = MAP.toLocal(lat, lon);
+    if (!MAP.bridges.some((b) => Math.hypot(b.x - x, b.y - y) < 150)) MAP.bridges.push({ x, y, name });
+  }
+}
 // The offline map and its road graph (null graph if the route guess couldn't load), for the route lock.
 export async function mapGraph() { await loadMap(); return { map: MAP, graph: GRAPH }; }
 

@@ -86,6 +86,61 @@ export function startsNear(g, x, y, r = 300, headingDeg = null, max = 12) {
   return near.slice(0, max).flatMap((s) => startsOnRoad(g, s.i, s.k, x, y, headingDeg));
 }
 
+// A start known only roughly (the tablet in a car park or a registration building, the GIs' start address looked
+// up, a tap on the map): every road within r metres of any of the anchors ({ x, y } local metres), at a point every
+// `step` metres along it, both ways. pickStarts keeps whichever the first turns fit. The step widens on a dense map
+// so there are at most maxPts points.
+export function startsAround(g, anchors, { r = 1500, step = 60, headingDeg = null, maxPts = 2500 } = {}) {
+  const pts = [], seen = new Set();
+  for (const a of anchors) {
+    for (const i of g.map.query(a.x - r, a.y - r, a.x + r, a.y + r)) {
+      const xy = g.map.roads[i];
+      for (let k = 0, s0 = 0; k + 3 < xy.xy.length; k += 2) {
+        const ax = xy.xy[k], ay = xy.xy[k + 1], dx = xy.xy[k + 2] - ax, dy = xy.xy[k + 3] - ay, len = Math.hypot(dx, dy);
+        for (let d = Math.ceil(s0 / 10) * 10; d <= s0 + len; d += 10) {   // every 10 m first; thinned below
+          const t = len > 0 ? (d - s0) / len : 0, x = ax + t * dx, y = ay + t * dy;
+          if (Math.hypot(x - a.x, y - a.y) > r) continue;
+          const key = `${i}:${d}`;
+          if (!seen.has(key)) { seen.add(key); pts.push({ i, k, x, y, d }); }
+        }
+        s0 += len;
+      }
+    }
+  }
+  const every = Math.max(step, Math.ceil((pts.length * 10) / maxPts / 10) * 10);
+  return pts.filter((p) => p.d % every === 0).flatMap((p) => startsOnRoad(g, p.i, p.k, p.x, p.y, headingDeg));
+}
+
+// The best of many candidate starts: a short lock over the first `turns` turns with every candidate at once and a
+// wide beam (lines that reach the same junction the same way keep only the best fit), then the best line's start
+// for each road and way, at most `keep` of them, for the full lock.
+export function pickStarts(g, rows, starts, { turns = 4, beam = 48, keep = 8, known = null, pins = null } = {}) {
+  const T = rows.filter((r) => r.action === 'turn' && r.dir && r.dir !== 'U' && Number.isFinite(r.D));
+  if (!T.length || starts.length <= keep) return starts.slice(0, keep);
+  const lastD = T[Math.min(turns, T.length) - 1].D;
+  const res = lockRoute(g, rows.filter((r) => !Number.isFinite(r.D) || r.D <= lastD + 1e-9), starts, { beam, known, pins, ranked: true });
+  if (!res?.ranked) return [];
+  const out = [], used = new Set();
+  for (const { start } of res.ranked) {
+    const st = starts[start], key = `${st.c.road}|${st.c.fwd}`;
+    if (used.has(key)) continue;
+    used.add(key); out.push(st);
+    if (out.length >= keep) break;
+  }
+  return out;
+}
+
+// Starts for the lock: the junction the first line names, when there's one near an anchor; else the roads around
+// the anchors, best first (startsAround, pickStarts).
+export function startsFor(g, rows, anchors, { r = 1500, headingDeg = null, known = null, pins = null } = {}) {
+  for (const a of anchors) for (const text of [rows[0]?.text, rows[1]?.text]) {
+    const st = findStart(g, text, a);
+    if (st && Math.hypot(g.vx[st.c.v] - a.x, g.vy[st.c.v] - a.y) < 3000) return [st];
+  }
+  const cands = startsAround(g, anchors, { r, headingDeg });
+  return cands.length ? pickStarts(g, rows, cands, { known, pins }) : [];
+}
+
 function startsOnRoad(g, i, k, x, y, headingDeg) {
   const out = [];
   for (const fwd of [true, false]) {
@@ -130,10 +185,11 @@ function cutAtS(P, s) {   // the path up to distance s (kept for callers placing
 // known(x, y): for a map still being fetched (core/corridor.js), whether the map is there around a point. A line
 // whose road ends where the map isn't yet waits there ("edge"), mildly marked down rather than counted a missed
 // turn, and the result's frontier says where each line needs more map.
-export function lockRoute(g, rows, starts, { beam = BEAM, startD = 0, pins = null, known = null } = {}) {
+// ranked: also return every line still in the running at the end as { start (its index in starts), logp }.
+export function lockRoute(g, rows, starts, { beam = BEAM, startD = 0, pins = null, known = null, ranked = false } = {}) {
   if (!starts?.length) return null;
   const turns = rows.filter((r) => r.action === 'turn' && r.dir && r.dir !== 'U' && Number.isFinite(r.D) && r.D > startD - 1e-9);
-  let lines = starts.map((st) => ({ c: st.c, P: st.P, legs: [], S: 0, anchorD: startD, logp: 0, steps: [], odoS: 0, odoD: 0 }));
+  let lines = starts.map((st, start) => ({ c: st.c, P: st.P, legs: [], S: 0, anchorD: startD, logp: 0, steps: [], odoS: 0, odoD: 0, start }));
   const roads = g.map.roads;
   for (const row of turns) {
     const next = [];
@@ -183,7 +239,7 @@ export function lockRoute(g, rows, starts, { beam = BEAM, startD = 0, pins = nul
         // A misread mileage: the next leg is measured from where the map says this turn is, not from the misread
         // number (which would put every turn after it off too); and the leg doesn't count toward the odometer factor.
         const misread = cd.relaxed === 'mileage', at = misread ? L.anchorD + st.s / (M_PER_MI * scale) : row.D;
-        next.push({ c: c2, P: P2, legs: [...L.legs, cutTo(cd.Pw, st.n)], S: L.S + st.s, anchorD: at, logp: L.logp + Math.log(score),
+        next.push({ c: c2, P: P2, legs: [...L.legs, cutTo(cd.Pw, st.n)], S: L.S + st.s, anchorD: at, logp: L.logp + Math.log(score), start: L.start,
           odoS: L.odoS + (misread ? 0 : st.s), odoD: L.odoD + (misread ? 0 : row.D - L.anchorD),
           steps: [...L.steps, { n: row.n, D: row.D, s: L.S + st.s, x: g.vx[st.v], y: g.vy[st.v], v: st.v, score, wide, road: roads[cd.b.road].name || null, angle: Math.round(cd.b.a), alts, pinned: !!pinXY, relaxed: cd.relaxed ?? null, err: Math.round(st.s - E), dir: cd.dir ?? row.dir }] });
       }
@@ -226,7 +282,8 @@ export function lockRoute(g, rows, starts, { beam = BEAM, startD = 0, pins = nul
   const scale = best.odoD >= 1 ? best.odoS / (best.odoD * M_PER_MI) : 1;
   // Where the lines still in the running need more map (known given): the first place each one ran off it.
   const frontier = lines.filter((L) => L.edge).map((L) => L.edge);
-  return { path, steps, scale, logp: best.logp, conf: Math.exp(best.logp / Math.max(1, steps.length)), lines: lines.length, frontier };
+  return { path, steps, scale, logp: best.logp, conf: Math.exp(best.logp / Math.max(1, steps.length)), lines: lines.length, frontier,
+    ...(ranked ? { ranked: lines.map((L) => ({ start: L.start, logp: L.logp })) } : {}) };
 }
 
 // Every row's place on the locked path: turns where they were made; other rows by their mileage between the

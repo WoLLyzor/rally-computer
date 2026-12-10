@@ -1,6 +1,9 @@
 // Route overview map for the Verify screen: the whole route as it was locked onto the road map at import,
 // north up, fitted to the route, so the crew can see every turn before driving.
-// mountRouteMap(container, { lock, instructions, map, onStep }) -> { update(lock), destroy() }
+// mountRouteMap(container, { lock, instructions, map, onStep, pick }) -> { update(lock), destroy() }
+// pick: { center: { lat, lon }, onPick(lat, lon), mark } when the route didn't fit the roads around the start it was
+// given: the map shows those roads, and one tap says where the route starts (the lock runs again from there). mark:
+// the centre is the start the map found (its first turns didn't fit), drawn as the S until a tap moves it.
 import { h, clear } from './dom.js';
 
 const HIT_PX = 28;   // tap target: a marker is hit within this many CSS px of its centre
@@ -30,7 +33,7 @@ function bounds(pts) {
   return { x0, y0, x1, y1 };
 }
 
-export function mountRouteMap(container, { lock = null, instructions = [], map = null, onStep = () => {} } = {}) {
+export function mountRouteMap(container, { lock = null, instructions = [], map = null, onStep = () => {}, pick = null } = {}) {
   const canvas = h('canvas', { class: 'rm-canvas' });
   const msg = h('div', { class: 'rm-msg', hidden: true });
   const pop = h('div', { class: 'rm-pop', hidden: true });
@@ -44,13 +47,17 @@ export function mountRouteMap(container, { lock = null, instructions = [], map =
   let pts = [], marks = [], startEnd = null;   // projected route (metres), step markers, S/F points
   let cx = 0, cy = 0, sc = 1, W = 0, H = 0, dpr = 1, picked = null;   // view: centre (m), px per metre, size
   let dead = false, touched = false;   // touched: the user has panned/zoomed, so a resize must not re-fit
+  const picking = !!(pick && map?.toLocal && map?.toLatLon);   // a map to tap the start on
+  let tapped = null;   // where the crew tapped (metres)
 
   // Turn the lock into projected metres. Returns false when there is nothing to draw.
   function load(L) {
     pts = []; marks = []; startEnd = null; picked = null; pop.hidden = true;
     const ok = !!(L && !L.error && L.path && L.path.ll && L.path.ll.length > 1);
-    root.classList.toggle('rm-empty', !ok);
+    root.classList.toggle('rm-empty', !ok && !picking);
     msg.hidden = ok;
+    // The hint mustn't catch the tap, nor hide the middle (where the app looked, or the start it found).
+    if (!ok && picking) { msg.textContent = 'Tap where the route starts.'; msg.style.pointerEvents = 'none'; msg.classList.add('rm-msg-top'); return false; }
     if (!ok) {
       msg.textContent = L && L.error === 'start' ? 'The route start could not be found on the map, so the route is not locked.'
         : L && L.error === 'none' ? 'The route could not be matched to the road map.' : 'No locked route yet.';
@@ -66,6 +73,7 @@ export function mountRouteMap(container, { lock = null, instructions = [], map =
 
   // Fit the view to the route's bounds with a margin.
   function fit() {
+    if (!pts.length && picking && W && H) { [cx, cy] = map.toLocal(pick.center.lat, pick.center.lon); sc = Math.min(W, H) / 9000; return; }   // 9 km across: a start 4 km off is in view, and a tap within a few hundred metres is enough (the lock searches 1.5 km around it)
     if (!pts.length || !W || !H) return;
     const b = bounds(pts), w = Math.max(b.x1 - b.x0, 50), hh = Math.max(b.y1 - b.y0, 50);
     sc = Math.min((W - 2 * MARGIN) / w, (H - 2 * MARGIN) / hh);
@@ -129,9 +137,18 @@ export function mountRouteMap(container, { lock = null, instructions = [], map =
     const ctx = canvas.getContext('2d'), ink = inks(root);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = ink.bg; ctx.fillRect(0, 0, W, H);
+    if (!pts.length && picking) { drawRoads(ctx, ink); drawPick(ctx, ink); return; }
     if (!pts.length) return;
     drawRoads(ctx, ink); drawPath(ctx, ink); drawMarkers(ctx, ink);
     placePop();
+  }
+
+  // Picking the start: a ring where the app looked, and the tap.
+  function drawPick(ctx, ink) {
+    const [ax, ay] = map.toLocal(pick.center.lat, pick.center.lon);
+    ctx.beginPath(); ctx.arc(sx(ax), sy(ay), 10, 0, Math.PI * 2); ctx.lineWidth = 2.5; ctx.strokeStyle = ink.watch; ctx.setLineDash([4, 4]); ctx.stroke(); ctx.setLineDash([]);
+    const s = tapped ?? (pick.mark ? [ax, ay] : null);
+    if (s) disc(ctx, sx(s[0]), sy(s[1]), 13, ink.route, ink.bg, 'S', ink.bg, '800 14px system-ui, sans-serif');
   }
 
   // The popup sits just above the picked marker (below it near the top edge); moved on every redraw.
@@ -185,6 +202,12 @@ export function mountRouteMap(container, { lock = null, instructions = [], map =
   const up = (e) => {
     const p = ptrs.get(e.pointerId); ptrs.delete(e.pointerId); pinch = 0;
     if (!p || e.type === 'pointercancel' || moved > 8 || ptrs.size) return;
+    if (!pts.length && picking) {   // the start, tapped
+      tapped = [cx + (e.offsetX - W / 2) / sc, cy - (e.offsetY - H / 2) / sc]; draw();
+      const [lat, lon] = map.toLatLon(tapped[0], tapped[1]);
+      pick.onPick?.(lat, lon);
+      return;
+    }
     const m = hit(e.offsetX, e.offsetY);
     if (m) { showPop(m); onStep(m.n); } else if (picked) { picked = null; draw(); }
   };

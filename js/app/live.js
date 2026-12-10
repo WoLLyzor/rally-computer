@@ -12,6 +12,7 @@ import { zoneKinds } from '../core/zones.js';
 import { RouteTracker } from '../core/tracker.js';
 import { speedBack } from '../core/recover.js';
 import { instructionPhrase, spokenDistance } from './voice.js';
+import { startPoint } from '../core/relock.js';
 
 const wrap180 = (d) => ((d + 540) % 360) - 180;
 const fmtMS = (s) => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}`;
@@ -44,6 +45,9 @@ export class LiveLoop {
     this.offStart = null; this.undo = [];
     this.headings = []; this.prevRb = null; this.gnssAccel = 0;
     this.lastFix = null; this.pendingGap = null;
+    // fixes: the last 2 minutes of GPS positions (for where the car left at START). onStartPoint(point): main.js
+    // checks the route's start there (startCheck); the tracker stays quiet while it runs (relocking).
+    this.fixes = []; this.onStartPoint = null; this.relocking = false;
     this.spokenSpeed = null; this.offSince = null; this.pauseTaken = new Set();
     this.log = []; this.track = []; this.trackT = null;   // track: 1 s GPS points for the exported log
     this.journal = [];   // one timeline for finding friction: crew actions, what the app said and showed, state every 10 s
@@ -119,7 +123,7 @@ export class LiveLoop {
   }
   trackFix(t, lat, lon, speed, heading) {
     const tr = this.tracker, e = this.engine;
-    if (!tr || !this.started || (this.lastTrackT != null && t >= this.lastTrackT && t - this.lastTrackT < 0.25)) return;
+    if (!tr || !this.started || this.relocking || (this.lastTrackT != null && t >= this.lastTrackT && t - this.lastTrackT < 0.25)) return;
     this.lastTrackT = t;
     const r = tr.update({ t, lat, lon, speed, heading }, tr.sOf(e.D));
     if (r.left && !this.lockLost) {
@@ -181,9 +185,10 @@ export class LiveLoop {
       }
       if (sm.headingValid && sm.speed_mps > 3) this.pushHeading(sm.t, sm.heading_deg);
       if (yaw !== null) { const ev = this.turns.push(sm.t, yaw, this.engine.s); if (ev) this.onTurn(ev); }
-      if (sm.fixOk) { this.onFix(sm.lat, sm.lon, sm.t); this.trackPoint(sm.t, sm.utc_ms, sm.lat, sm.lon, sm.speed_mps); this.trackFix(sm.t, sm.lat, sm.lon, sm.speed_mps, sm.headingValid ? sm.heading_deg : null); }
+      if (sm.fixOk) { this.noteFix(sm.t, sm.lat, sm.lon, sm.hAcc_m); this.onFix(sm.lat, sm.lon, sm.t); this.trackPoint(sm.t, sm.utc_ms, sm.lat, sm.lon, sm.speed_mps); this.trackFix(sm.t, sm.lat, sm.lon, sm.speed_mps, sm.headingValid ? sm.heading_deg : null); }
     } else if (sm.src === 'gps') {
       this.engine.ingest(sm);
+      this.noteFix(sm.t, sm.lat, sm.lon, sm.acc_m);
       if (sm.acc_m < 30) {
         this.onFix(sm.lat, sm.lon, sm.t);
         if (!(sm.t - this.engine.last.racebox < 2)) { this.trackPoint(sm.t, sm.wallMs, sm.lat, sm.lon, sm.speed_mps); this.trackFix(sm.t, sm.lat, sm.lon, sm.speed_mps ?? 0, sm.heading_deg ?? null); }
@@ -195,6 +200,15 @@ export class LiveLoop {
         if (prev) { const ev = this.turns.push(sm.t, -wrap180(sm.heading_deg - prev.h) / Math.max(0.2, sm.t - prev.t), this.engine.s); if (ev) this.onTurn(ev); }
       }
     } else if (sm.src === 'obd') this.engine.ingest(sm);
+  }
+
+  // A position for startPoint, every half second at most, the last 2 minutes kept. acc: metres, or null if unknown.
+  noteFix(t, lat, lon, acc) {
+    if (!Number.isFinite(lat) || !Number.isFinite(lon) || !Number.isFinite(t)) return;
+    const f = this.fixes, last = f[f.length - 1];
+    if (last && t >= last.t && t - last.t < 0.5) return;
+    f.push({ t, lat, lon, acc: Number.isFinite(acc) ? acc : null });
+    while (f.length && f[0].t < t - 120) f.shift();
   }
 
   trackPoint(t, utcMs, lat, lon, v) {
@@ -300,6 +314,7 @@ export class LiveLoop {
         this.startTod = now; this.lastRichta = now;   // Richta's beep at the start is this start
         this.progress.jump(this.schedule.rows[0]?.n ?? 1);
         this.addLog(`Start at ${fmtTod(now)}${pa ? ` (mileage from where the car pulled away, ${Math.round(now - pa.tod)} s earlier)` : ''}`);
+        this.checkStart(pa);
         break;
       }
       case 'mark': {
@@ -593,12 +608,20 @@ export class LiveLoop {
   restartTod(r) { return parseTod(r.restart_tod) + (r.restart_plus_car ? 60 * (this.settings.carNumber ?? 0) : 0); }
   // Raw distance at an earlier clock time (the engine keeps the last 120 s).
   sAtTod(tod) { const e = this.engine; return e.sAt((e.t ?? 0) - (this.clock.nowTod() - tod)); }
-  // Where the car pulled away after a stop in the last withinS seconds ({s, tod}), or null (still stopped, or no stop).
+  // START: where the car left, for main.js to check the route's start there (core/relock.js). With no GPS fix,
+  // nothing. The tracker raises no 'Off the route' while the check runs.
+  checkStart(pa) {
+    const pt = this.onStartPoint ? startPoint(this.fixes, pa) : null;
+    if (!pt) return;
+    this.relocking = true;
+    Promise.resolve().then(() => this.onStartPoint(pt)).catch((err) => console.warn('start check', err)).finally(() => { this.relocking = false; });
+  }
+  // Where the car pulled away after a stop in the last withinS seconds ({s, tod, t}), or null (still stopped, or no stop).
   pulledAway(withinS) {
     const e = this.engine, h = e.hist, tE = e.t ?? 0;
     for (let i = h.length - 1; i > 0; i--) {
       if (h[i].t < tE - withinS) break;
-      if (h[i].s - h[i - 1].s < 0.3 * Math.max(0.001, h[i].t - h[i - 1].t)) return i === h.length - 1 ? null : { s: h[i].s, tod: this.clock.nowTod() - (tE - h[i].t) };
+      if (h[i].s - h[i - 1].s < 0.3 * Math.max(0.001, h[i].t - h[i - 1].t)) return i === h.length - 1 ? null : { s: h[i].s, tod: this.clock.nowTod() - (tE - h[i].t), t: h[i].t };
     }
     return null;
   }

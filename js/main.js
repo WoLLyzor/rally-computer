@@ -7,18 +7,20 @@ import { briefing } from './core/briefing.js';
 import { mountSettings } from './ui/settings.js';
 import { mountDriver } from './ui/driver.js';
 import { mountNavigator } from './ui/navigator.js';
-import { mountMap, mapGraph, loadMap, resetMap, builtinMap } from './ui/map.js';
+import { mountMap, mapGraph, loadMap, resetMap, builtinMap, addBridges } from './ui/map.js';
 import { parseText, reparse } from './core/parser.js';
 import { runChecks, computeLegs, assignSections, normalizeInstruction, fmtTod, zoneEdge } from './core/instruction.js';
 import { buildDigest } from './core/extract.js';
 import { createReader } from './app/reader.js';
-import { savePages, loadPages, takeShared } from './app/pagestore.js';
+import { savePages, loadPages, takeShared, loadStep, saveStep } from './app/pagestore.js';
+import { lineValues, kitReport, kitName } from './core/kitreport.js';
 import { store, loadSettings, saveSettings } from './app/store.js';
 import { RallyClock } from './app/clock.js';
 import { Voice } from './app/voice.js';
 import { LiveLoop } from './app/live.js';
 import { segmentTable, buildSchedule } from './core/timing.js';
 import { LOCK_V } from './core/routelock.js';
+import { doubtfulStart } from './core/relock.js';
 import { renderTimes } from './ui/times.js';
 import { RaceBox } from './sensors/racebox.js';
 import { TabletGps, listenButtons } from './sensors/gps.js';
@@ -121,18 +123,35 @@ function lockShare(lock) { const st = lock?.steps || []; return st.length ? st.f
 async function lockRouteNow(at = null) {
   const ins = S.route?.instructions, savedAt = S.route?.savedAt;
   if (!ins?.length) return null;
-  const { findStart, startsNear, lockRoute, serializeLock } = await import('./core/routelock.js');
-  const rows = buildSchedule(ins, { startTod: 0 }).rows;
   if (at) { S.route.start = { lat: at.lat, lon: at.lon, heading: at.heading ?? null, src: 'gps' }; store.set('route', S.route); }
   const start = S.route.start ?? null, t0 = Date.now();
-  let lock = null, map = null, how = null, info = {};
   const say = (t) => { S.status.map = t; S.view?.mapStatus?.(t); };
+  const { lock: lk } = await workOutLock(start, ins, { say, routeId: savedAt });
+  if (S.route?.savedAt !== savedAt) return null;   // changed meanwhile: a newer lock is coming
+  S.route.lock = lk;
+  store.set('route', S.route);
+  reloadMap();
+  say(lk.error ? S.status.map : '');
+  const info = lk.mapInfo || {};
+  live?.jot('lock', { ok: !lk.error, map: lk.map ?? null, flagged: lk.flagged?.length ?? null, error: lk.error ?? null, tiles: info.tiles ?? null, kb: info.kb ?? null, down: info.down ?? null, ms: Date.now() - t0 });
+  live?.setLock(S.route.lock);
+  S.view?.lockInfo?.(S.route.lock);
+  return S.route.lock;
+}
+// The lock from a start: { lock, keep }. lock: the stored form, or { error, mapInfo } when there's none. It changes
+// nothing of the route's but its map from the tiles (app/mapfetch.js), saved for the Drive map and GET ME BACK; with
+// trial (the START check's try), not even that: keep() saves it, once the try's lock is adopted.
+async function workOutLock(start, ins, { say = () => {}, routeId = S.route?.savedAt, trial = false } = {}) {
+  const { findStart, startsFor, lockRoute, serializeLock } = await import('./core/routelock.js');
+  const rows = buildSchedule(ins, { startTod: 0 }).rows, pins = S.route?.lockPins || null;
+  let lock = null, map = null, how = null, info = {}, keep = async () => {};
   if (start) {
     try {
       const { lockOnTiles } = await import('./app/mapfetch.js');
       say('Getting the map for the route…');
-      const r = await lockOnTiles({ rows, start, pins: S.route?.lockPins || null, routeId: savedAt,
+      const r = await lockOnTiles({ rows, start, pins, routeId, trial,
         onProgress: (p) => say(p.stage === 'fetch' ? `Getting the map: ${p.have} pieces so far, ${p.fetching} more…` : `Placing the route on the map: ${p.placed} of ${p.turns} turns…`) });
+      if (r.keep) keep = r.keep;
       info = { tiles: r.tiles, rounds: r.rounds, ms: r.ms, down: r.down, failed: r.failed?.length ?? 0, sources: r.doc?.sources ?? [], kb: Math.round((r.stats?.bytes ?? 0) / 1000), cached: r.stats?.cached ?? 0 };
       if (r.lock && r.map && lockShare(r.lock) >= GOOD_LOCK) { lock = r.lock; map = r.map; how = 'tiles'; }
       else if (r.lock) info.weak = Math.round(lockShare(r.lock) * 100);
@@ -141,24 +160,47 @@ async function lockRouteNow(at = null) {
   if (!lock) {   // no tiles (no signal, both map sources down): the built-in map, when the route starts inside it
     const b = await builtinMap().catch(() => null);
     if (b?.graph) {
-      const near = start && b.map.inside(start.lat, start.lon) ? b.map.toLocal(start.lat, start.lon) : null, nearXY = near ? { x: near[0], y: near[1] } : null;
-      const st = findStart(b.graph, rows[0]?.text, nearXY) ?? findStart(b.graph, rows[1]?.text, nearXY);
-      const starts = st ? [st] : nearXY ? startsNear(b.graph, nearXY.x, nearXY.y, 300, start.heading ?? null) : [];
-      const L = starts.length ? lockRoute(b.graph, rows, starts, { pins: S.route?.lockPins || null }) : null;
+      // Around the start (and the GIs' address) when it's on the built-in map; with no start, the junction the
+      // first line names, wherever it is on the map (the practice route).
+      const anchors = start ? [start, ...(start.also || [])].filter((a) => b.map.inside(a.lat, a.lon)).map((a) => { const [x, y] = b.map.toLocal(a.lat, a.lon); return { x, y }; }) : [];
+      const st = anchors.length ? null : findStart(b.graph, rows[0]?.text) ?? findStart(b.graph, rows[1]?.text);
+      const starts = anchors.length ? startsFor(b.graph, rows, anchors, { headingDeg: start.heading ?? null, pins }) : st ? [st] : [];
+      const L = starts.length ? lockRoute(b.graph, rows, starts, { pins }) : null;
       if (L && lockShare(L) >= GOOD_LOCK) { lock = L; map = b.map; how = 'builtin'; }
     }
   }
-  if (S.route?.savedAt !== savedAt) return null;   // changed meanwhile: a newer lock is coming
   const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
-  S.route.lock = lock ? { ...serializeLock(lock, rows, map), map: how, mapInfo: info }
-    : { v: 1, at: Date.now(), error: !start ? 'start' : info.weak != null ? 'weak' : offline ? 'offline' : info.down?.length ? 'source' : 'none', mapInfo: info };
-  store.set('route', S.route);
-  resetMap();
-  say(lock ? '' : S.status.map);
-  live?.jot('lock', { ok: !!lock, map: how, flagged: S.route.lock.flagged?.length ?? null, error: S.route.lock.error ?? null, tiles: info.tiles ?? null, kb: info.kb ?? null, down: info.down ?? null, ms: Date.now() - t0 });
+  return { keep, lock: lock ? { ...serializeLock(lock, rows, map), map: how, mapInfo: info }
+    : { v: 1, at: Date.now(), error: !start ? 'start' : info.weak != null ? 'weak' : offline ? 'offline' : info.down?.length ? 'source' : 'none', mapInfo: info } };
+}
+// The route's map changed (a new lock, more tiles): loaded again now, so a Drive map in use keeps drawing.
+function reloadMap() { resetMap(); loadMap().catch((e) => console.warn('map', e)); }
+// START: the car stands at the start line, better evidence of where the route starts than the import had. More
+// than 300 m from where the locked route starts, the route is locked again from there alone, and the new lock is
+// kept only when it isn't weak, fits at least as well and starts there (core/relock.js). No voice; one log line
+// when it moves. The try's map from the tiles is saved for the route only with its lock: one that isn't kept leaves
+// the route's own map (the Drive map, GET ME BACK) as it was.
+// The odometer's zero and the timing don't change.
+async function startCheck(pt) {
+  const lk = S.route?.lock, savedAt = S.route?.savedAt, ins = S.route?.instructions;
+  if (!lk || lk.error || !ins?.length) return;
+  const { relockAtStart } = await import('./core/relock.js');
+  const start = { lat: pt.lat, lon: pt.lon, src: 'start' };
+  let keepMap = async () => {};
+  const r = await relockAtStart({ point: pt, lock: lk, lockFrom: async () => {
+    const { lock: L, keep } = await workOutLock(start, ins, { routeId: savedAt, trial: true });
+    keepMap = keep;
+    return L.error ? { lock: null, why: L.error } : { lock: L };
+  } });
+  const still = S.route?.savedAt === savedAt && S.route.lock === lk;   // a line fixed meanwhile: its own lock wins
+  live?.jot('relock', { d_m: r.d_m ?? null, fitOld: r.fitOld ?? null, fitNew: r.fitNew ?? null, away_m: r.away_m ?? null, ms: r.ms ?? null, adopted: !!(r.adopted && still), why: r.adopted && !still ? 'changed' : r.why, from: pt.src });
+  if (!r.adopted || !still) return;   // the try's map goes with it
+  await keepMap();
+  S.route.lock = r.lock; S.route.start = start; store.set('route', S.route);
+  reloadMap();
   live?.setLock(S.route.lock);
+  live?.addLog('Route start moved to where you left; the map follows from there');
   S.view?.lockInfo?.(S.route.lock);
-  return S.route.lock;
 }
 // Why the route has no map, in plain words, and what the app does instead.
 function mapProblem(lk) {
@@ -266,6 +308,7 @@ function ensureLive() {
   }
   voice.onSay = (text) => live?.jot('say', { text });
   live.setLock(S.route?.lock ?? null);
+  live.onStartPoint = (pt) => startCheck(pt);
   appVersion().then((v) => live.jot('open', { v, restored, gap_s: restored ? Math.round((Date.now() - snap.wallMs) / 1000) : null, screen: location.hash || '#home' }));
   return live;
 }
@@ -353,11 +396,13 @@ function showScan() {
       if (S.check?.stages[0]?.state === 'run') { const done = [...readState.values()].filter((x) => x === 'done').length; checkStage('read', 'run', `${done} of ${S.check.pageCount} pages read${e.message ? ` · ${e.message}` : ''}`); }
     },
     onNote: (t) => { S.importNotes.push(t); if (S.check) { S.check.notes.push(t); S.view?.update?.(); } else S.view?.note?.(t); } });
+  if (loadStep() === 'route') reader.closeRules();   // the crew had moved on to the route pages before a reload
   const status = () => (reader.mode() === 'cloud'
-    ? { tone: 'info', text: 'Claude reads each page as it comes in, and the tablet reads every number again to check it. After the last page, the app gets the map for the route and checks every line.' }
+    ? { tone: 'info', text: 'Claude reads the rules pages as they come in, then the route pages once the rules are read, and the tablet reads every number again to check it. After Done, the app gets the map for the route and checks every line.' }
     : { tone: 'info', text: `The tablet reads each page as it comes in${reader.why() ? ` (${reader.why()})` : ''}; the first time, it fetches its reader (about 7 MB). After the last page, the app gets the map for the route and checks every line.` });
   S.view = mountScan(box, {
     status, restore: loadPages, takeShared,
+    step: loadStep, onStep: (st) => { saveStep(st); if (st === 'route') reader.closeRules(); else reader.reset(); },
     // With the 'rallymaster-ok' policy, Claude reads at an event only with that tick; a home test always may.
     ticks: POLICY.CLOUD_POLICY === 'rallymaster-ok' ? [['rallymasterOk', 'The rallymaster allows cloud reading'], ['homeTest', 'Home test (practice, an old packet)']] : [],
     tickState: () => S.scanCtx || {},
@@ -398,8 +443,13 @@ async function runImport(pages, reader) {
   location.hash = '#check';
   const res = await reader.finish(pages);
   if (!res.instructions.length) { checkStage('read', 'fail', 'No route instructions could be read. Go back to Read, check the pages and try again.'); return; }
+  // For the test kit (core/kitreport.js): when the pages came in, the lines as first read, and who read each page.
+  const at = ok.map((p) => p.addedAt).filter((t) => t > 0);
   setRoute(res.instructions, { source: res.source, pageRowCounts: res.pageRowCounts, extraFlags: res.pageFlags, usage: res.usage, digest: res.digest, pageKinds: res.pageKinds,
-    aidsBan: res.aidsBan ?? null, importLog: { done: tDone }, settled: {}, start: null, carConfirmed: false, lockPins: null }, { lock: false });
+    aidsBan: res.aidsBan ?? null, importLog: { done: tDone, firstPage: at.length ? Math.min(...at) : null, lastPage: at.length ? Math.max(...at) : null }, settled: {}, start: null, carConfirmed: false, lockPins: null,
+    tabletReason: res.tabletReason ?? null, importStatus: null, importReasons: null, importShown: [], importFinal: null,
+    importPages: (res.pagesRead || []).map((p) => ({ ...p, kind: res.pageKinds?.[p.page] ?? null, rows: res.pageRowCounts?.[p.page] ?? null })) }, { lock: false });
+  S.route.importRead = lineValues(S.route.instructions); store.set('route', S.route);
   if (res.source !== 'cloud' && res.tabletReason) S.check.notes.push(`Read on the tablet: ${res.tabletReason}.`);
   if (res.failedPages?.length) S.check.notes.push(`Page${res.failedPages.length > 1 ? 's' : ''} ${res.failedPages.join(', ')} couldn’t be fully read: go back to Read to retake ${res.failedPages.length > 1 ? 'them' : 'it'}, or check the lines around ${res.failedPages.length > 1 ? 'them' : 'it'} on the Verify screen.`);
   const cost = res.usage ? POLICY.costOf(res.usage, S.settings.modelA) : null;
@@ -440,13 +490,23 @@ async function findRouteStart(digest) {
   let place = null;
   if (digest?.start_place) { const { findPlace } = await import('./app/geocode.js'); place = await findPlace(digest.start_place).catch(() => null); }
   const far = (a, b) => Math.hypot((a.lat - b.lat) * 110540, (a.lon - b.lon) * 111320 * Math.cos((a.lat * Math.PI) / 180));
-  if (fix && (!place || far(fix, place) < 5000)) return { lat: fix.lat, lon: fix.lon, heading: fix.heading ?? null, src: 'gps' };
+  // The lock searches around both when both are known (the car parked away from the start line, an address that's off).
+  if (fix && (!place || far(fix, place) < 5000)) return { lat: fix.lat, lon: fix.lon, heading: fix.heading ?? null, src: 'gps', ...(place ? { also: [{ lat: place.lat, lon: place.lon, src: 'gis' }] } : {}) };
   if (place) return { lat: place.lat, lon: place.lon, src: 'gis', name: place.name };
   return null;
 }
 async function setStart(kind, text) {
   try {
+    if (kind === 'keep') {   // "It starts here": the lock stays, and this start isn't asked about again
+      const s0 = S.route.lock?.path?.ll?.[0];
+      if (s0) S.route.startKept = { lat: s0[0], lon: s0[1] };
+      S.check.start = { need: false }; store.set('route', S.route);
+      live?.jot('start', { src: 'kept' });
+      S.view?.update?.();
+      return;
+    }
     if (kind === 'here') { const f = await hereFix(); S.route.start = { lat: f.lat, lon: f.lon, heading: f.heading ?? null, src: 'gps' }; }
+    else if (kind === 'tap') S.route.start = { lat: text.lat, lon: text.lon, src: 'tap' };
     else {
       const { findPlace } = await import('./app/geocode.js'), p = await findPlace(text);
       if (!p) { S.check.start = { need: true, text: `Couldn’t find “${text}”. Try the town and state, or type the start as lat, lon.` }; S.view?.update?.(); return; }
@@ -471,9 +531,18 @@ function mapStage(lk) {
   if (!S.check || !lk) return;
   if (lk.error) {
     checkStage('map', 'fail', `No map: ${mapProblem(lk)}`);
-    if (lk.error === 'weak' || lk.error === 'start') S.check.start = { need: true, text: `The route doesn’t fit the roads where the app looked: ${mapProblem(lk)}` };
+    if (lk.error === 'weak' || lk.error === 'start') S.check.start = { need: true, text: `The route doesn’t fit the roads where the app looked: ${mapProblem(lk)}${lk.error === 'weak' && S.route?.start ? ' Tap where the route starts on the map, or say where it starts.' : ''}`,
+      pick: lk.error === 'weak' && S.route?.start ? { lat: S.route.start.lat, lon: S.route.start.lon } : null };
   } else {
     const i = lk.mapInfo || {};
+    // The first turns don't fit the roads here: the start may be wrong (core/relock.js). Not asked after a tap (the
+    // crew said where), nor again once the crew kept this start.
+    const doubt = doubtfulStart(lk), s0 = lk.path?.ll?.[0], kept = S.route?.startKept;
+    const keptHere = kept && s0 && Math.hypot((kept.lat - s0[0]) * 110540, (kept.lon - s0[1]) * 111320 * Math.cos((s0[0] * Math.PI) / 180)) < 100;
+    if (doubt.length && s0 && S.route?.start?.src !== 'tap' && !keptHere) {
+      if (!S.check.start?.doubt) live?.jot('start-doubt', { turns: doubt });
+      S.check.start = { need: true, doubt, text: 'The first turns don’t fit the roads here. If the route starts somewhere else, tap there.', pick: { lat: s0[0], lon: s0[1], mark: true } };
+    } else if (S.check.start?.doubt) S.check.start = { need: false };
     checkStage('map', 'done', `${lk.rows.filter((r) => r.turn).length} turns placed${lk.flagged?.length ? `, ${lk.flagged.length} to settle` : ''} (${lk.map === 'tiles' ? `${(i.sources || []).join(' + ') || 'map'}, ${i.tiles} map pieces, ${msText(i.ms ?? 0)}` : 'the built-in map'}).`);
   }
 }
@@ -506,7 +575,25 @@ async function recheckNow() {
     text: `${S.route.digest?.first_car_out ? `The GIs: first car out at ${S.route.digest.first_car_out}, ${iv} minute${iv > 1 ? 's' : ''} apart. ` : 'The GIs don’t give the first car’s time: check the start time in Settings. '}Car ${S.settings.carNumber} leaves at ${fmtTod(out)}.` };
   S.check.briefing = briefing({ instructions: S.route.instructions, digest: S.route.digest, lock: lk, checks: { summary: S.check.summary }, car: S.route.carConfirmed ? { number: S.settings.carNumber, outTod: out } : null, banned: S.route.aidsBan });
   checkStage('check', 'done', `${res.summary.confirmed} confirmed, ${S.check.disputes.length} to check${res.summary.unchecked ? `, ${res.summary.unchecked} with nothing to check them by` : ''}.`);
-  if (!S.route.importLog?.review) logImport('review', { disputed: S.check.disputes.length, confirmed: res.summary.confirmed, unchecked: res.summary.unchecked, lines: res.summary.lines });
+  // For the test kit: every line the crew is shown, and each line's result as of the latest check (Ready keeps the
+  // last). The review screen counts from the first check with the route on a map (a start that didn't fit, then a
+  // tap, is part of the wait); with no map at all, from the first check (set at Ready).
+  S.route.importShown = [...new Set([...(S.route.importShown || []), ...S.check.disputes.map((d) => d.n)])];
+  S.route.importStatus = Object.fromEntries(res.rows.map((r) => [r.n, r.status]));
+  S.route.importReasons = Object.fromEntries(res.disputed.map((d) => [d.n, d.reasons.map((x) => x.text)]));
+  if (S.route.importLog && !S.route.importLog.checked) S.route.importLog.checked = Date.now();
+  store.set('route', S.route);
+  if (!S.route.importLog?.review && lk && !lk.error) logImport('review', { disputed: S.check.disputes.length, confirmed: res.summary.confirmed, unchecked: res.summary.unchecked, lines: res.summary.lines });
+}
+
+// After Ready, in the background: the covered bridges along a route whose map came from tiles (app/osmextra.js).
+// Nothing waits on it; the journal notes how it went.
+function routeExtrasLater() {
+  const lk = S.route?.lock, routeId = S.route?.savedAt;
+  if (lk?.map !== 'tiles' || !lk.path?.ll?.length || navigator.onLine === false) return;
+  import('./app/osmextra.js').then(({ addRouteExtras }) => addRouteExtras({ path: lk.path, routeId }))
+    .then((r) => { live?.jot('osm-extra', { bridges: r.bridges.length, server: r.server, s: Math.round(r.ms / 1000) }); if (r.bridges.length && S.route?.savedAt === routeId) addBridges(r.bridges); })
+    .catch((e) => live?.jot('osm-extra', { error: String(e?.message || e).slice(0, 120) }));
 }
 
 // The crew's answer to a line in dispute: the reading they chose (or the junction), and the line counts as checked.
@@ -538,6 +625,16 @@ function showCheck() {
     routeMap: async (el) => { const { map } = await mapGraph().catch(() => ({ map: null })); const { mountRouteMap } = await import('./ui/routemap.js'); return mountRouteMap(el, { lock: S.route?.lock, instructions: S.route?.instructions || [], map }); },
     actions: {
       choose: settle, start: setStart,
+      // The roads fetched around the start the route didn't fit (or the built-in map's), to tap the start on.
+      pickMap: async (box, at, onPick) => {
+        const [{ loadRouteDoc }, { decodeMap }, { mountRouteMap }, { growRouteMap }] = await Promise.all([import('./app/tiles.js'), import('./core/mapview.js'), import('./ui/routemap.js'), import('./app/mapfetch.js')]);
+        // The roads 6 km around where the app looked, so a start a few km off is on the map to tap (with signal).
+        const grown = navigator.onLine === false ? null : await growRouteMap({ lat: at.lat, lon: at.lon, routeId: S.route.savedAt, m: 6000 }).catch(() => null);
+        const doc = grown ?? await loadRouteDoc(S.route.savedAt);
+        let map = doc ? decodeMap(doc) : null;
+        if (!map) { const b = await builtinMap().catch(() => null); if (b?.map.inside(at.lat, at.lon)) map = b.map; }
+        return mountRouteMap(box, { map, pick: { center: at, onPick, mark: !!at.mark } });
+      },
       car: (n) => {
         if (!(n >= 0)) return;
         S.settings = { ...S.settings, carNumber: Math.round(n) }; saveSettings(S.settings);
@@ -545,7 +642,7 @@ function showCheck() {
         S.route.carConfirmed = true; store.set('route', S.route); live?.jot('car', { n: Math.round(n) }); recheck();
       },
       brief: () => { voice.speak(S.check.briefing, { alert: false }); live?.jot('briefing', {}); },
-      ready: () => { logImport('ready', { disputed: S.check.summary?.disputed ?? null, settled: Object.keys(S.route.settled || {}).length, total_s: S.route.importLog?.done ? Math.round((Date.now() - S.route.importLog.done) / 1000) : null }); S.check = null; location.hash = '#drive'; },
+      ready: () => { S.route.importFinal = lineValues(S.route.instructions); if (S.route.importLog && !S.route.importLog.review) S.route.importLog.review = S.route.importLog.checked ?? null; logImport('ready', { disputed: S.check.summary?.disputed ?? null, settled: Object.keys(S.route.settled || {}).length, total_s: S.route.importLog?.done ? Math.round((Date.now() - S.route.importLog.done) / 1000) : null }); S.check = null; routeExtrasLater(); location.hash = '#drive'; },
       edit: () => { location.hash = '#verify'; },
     },
   });
@@ -833,10 +930,32 @@ function saveLogFile() {
 async function shareLogFile() {
   try { await navigator.share({ files: [new File([logText()], logName(), { type: 'text/plain' })], title: 'Rally log' }); } catch { /* cancelled */ }
 }
+// The tablet test kit: one ZIP with the import's report (core/kitreport.js), the route, the log and the page
+// photos, for tools/kit/score_kit.mjs on the PC. Shared when the tablet can share it, else saved to Downloads.
+async function testKitFile() {
+  const { zipStore } = await import('./core/zip.js');
+  const route = S.route || {}, pages = await loadPages(), files = [];
+  for (const [i, p] of pages.entries()) files.push({ name: `pages/page${String(i + 1).padStart(2, '0')}.${/png/i.test(p.file.type) ? 'png' : 'jpg'}`, data: new Uint8Array(await p.file.arrayBuffer()) });
+  const usd = route.usage ? POLICY.costOf(route.usage, S.settings.modelA) : null;
+  const report = kitReport({ route, version: await appVersion(), usd: usd == null ? null : +usd.toFixed(3) });
+  for (const p of report.reading.pages) p.file = files[p.page - 1]?.name ?? null;
+  const zip = zipStore([{ name: 'report.json', data: JSON.stringify(report, null, 1) },
+    { name: 'route.json', data: JSON.stringify({ instructions: route.instructions || [], start: route.start || null, digest: route.digest || null }) },
+    { name: 'log.txt', data: logText() }, ...files]);
+  return new File([zip], kitName(), { type: 'application/zip' });
+}
+async function saveTestKit() {
+  let file;
+  try { file = await testKitFile(); } catch (e) { alert(`The test file couldn’t be made: ${e.message || e}`); return; }
+  try { if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file], title: 'Rally test file' }); return; } } catch (e) { if (e?.name === 'AbortError') return; }
+  const a = h('a', { href: URL.createObjectURL(file), download: file.name });
+  document.body.append(a); a.click(); a.remove();
+  alert(`Saved to Downloads: ${file.name}. Send it to the PC (Quick Share or USB).`);
+}
 const canShareFiles = () => { try { return !!navigator.canShare?.({ files: [new File(['x'], 'x.txt', { type: 'text/plain' })] }); } catch { return false; } };
 
 function showLog() {
-  app.append(topbar('Log', [h('button', { onclick: saveLogFile }, 'Save file'), ...(canShareFiles() ? [h('button', { onclick: shareLogFile }, 'Share')] : [])]));
+  app.append(topbar('Log', [h('button', { onclick: saveLogFile }, 'Save file'), ...(canShareFiles() ? [h('button', { onclick: shareLogFile }, 'Share')] : []), h('button', { onclick: saveTestKit }, 'Test file')]));
   const lines = (live?.log || []).map((e) => `${fmtTod(e.t_s)}  ${e.text}`).join('\n');
   const eng = (live?.engine.log || []).map((e) => `${e.t.toFixed(1)}  ${e.text}`).join('\n');
   app.append(h('div', { class: 'log' }, lines || 'No events yet.', '\n\n— distance engine —\n', eng || '—', '\n\n— voice —\n',

@@ -1,6 +1,6 @@
 // Offline cache (A7: full function in airplane mode after the study period). Cache-first for the app's
 // own files; anything cross-origin (the Claude API during the study period) goes to the network.
-const VERSION = '6d1b71890c71';   // tools/build_precache.mjs writes a content hash here
+const VERSION = 'cb957e49fd42';   // tools/build_precache.mjs writes a content hash here
 const CACHE = `rally-${VERSION}`;
 const OLD_APP = /^rally-[0-9a-f]{12}$/;   // an earlier version's app files (not the map area, kept pages or shared files)
 
