@@ -20,6 +20,7 @@ export class ExtractError extends Error {
 }
 
 const str = { type: 'string' };
+const BOX = { type: 'array', items: { type: 'number' } };   // [left, top, right, bottom], fractions of the image; [] for none
 const ROW_A = {
   type: 'object',
   properties: {
@@ -34,9 +35,11 @@ const ROW_A = {
     control: { type: 'string', enum: ['open', 'passage', 'diyc', 'gps', ''] },
     reset_odo: { type: 'boolean' }, restart_tod: str, note: str,
     y_top: { type: 'number' }, y_bottom: { type: 'number' }, legible: { type: 'boolean' },
+    om_box: BOX, cast_box: BOX, amount_box: BOX,
   },
   required: ['n', 'label', 'om', 'text', 'action', 'dir', 'cue', 'onto', 'sign_text', 'sign_rel', 'sign_side', 'landmark', 'count',
-    'cast_mph', 'pause', 'gain', 'zone', 'zone_edge', 'control', 'reset_odo', 'restart_tod', 'note', 'y_top', 'y_bottom', 'legible'],
+    'cast_mph', 'pause', 'gain', 'zone', 'zone_edge', 'control', 'reset_odo', 'restart_tod', 'note', 'y_top', 'y_bottom', 'legible',
+    'om_box', 'cast_box', 'amount_box'],
   additionalProperties: false,
 };
 export const PAGE_KINDS = ['route', 'general', 'other'];
@@ -66,9 +69,10 @@ export const SCHEMA_G = {
     special_instructions: listOf({ label: str, text: str }),
     pause_units: { type: 'string', enum: ['minutes', 'seconds', 'hundredths', 'not_stated'] },
     timing_unit: { type: 'string', enum: ['seconds', 'hundredths', 'not_stated'] },
-    start: str,
+    start: str, start_place: str, first_car_out: str, car_interval_min: { type: 'number' },
+    aids: { type: 'string', enum: ['allowed', 'banned', 'not_stated'] }, aids_text: str,
   },
-  required: ['title', 'definitions', 'rules', 'special_instructions', 'pause_units', 'timing_unit', 'start'],
+  required: ['title', 'definitions', 'rules', 'special_instructions', 'pause_units', 'timing_unit', 'start', 'start_place', 'first_car_out', 'car_interval_min', 'aids', 'aids_text'],
   additionalProperties: false,
 };
 
@@ -102,6 +106,7 @@ On a route page, transcribe every route instruction in order from top to bottom.
   - reset_odo: true if the row re-zeroes the odometer ("/0.00" or a reset instruction). restart_tod: a printed restart or leave time as "HH:MM:SS", else "".
 - y_top and y_bottom: the row's vertical extent as fractions of the image height (0 is the top edge).
 - legible: false if any character of the number, mileage or text is uncertain.
+- om_box, cast_box, amount_box: where the row's mileage number, its CAST speed digits and its pause or gain amount are printed, each as [left, top, right, bottom] fractions of the image width and height (0, 0 is the top-left corner), drawn tightly around those digits only (not the words around them, not the "/0.00" of a reset). [] when the row has none. The tablet reads these boxes again on its own to check the numbers.
 
 Also report rows_on_page: count the numbered route instructions on the page (not lettered ones), separately from transcribing them. Do not invent, skip, merge or correct rows.`;
 
@@ -120,6 +125,9 @@ export const PROMPT_G = `This page is part of the general instructions (GIs), de
 - pause_units: whether pause and gain amounts are in minutes (decimal minutes), seconds, or hundredths of a minute (PAUSE 25 = 0.25 minute), if the page says; else not_stated.
 - timing_unit: whether scoring is in seconds or hundredths of a minute, if the page says; else not_stated.
 - start: the start time, car interval and odometer-check details if printed, else "".
+- start_place: where the rally starts (the venue and its address or town) exactly as printed, else "".
+- first_car_out: when the first car leaves, as HH:MM or HH:MM:SS, else "". car_interval_min: the minutes between cars, else 0.
+- aids: banned if the rules forbid phones, computers, tablets, GPS or other navigation devices, or outside help, during the rally; allowed if they say such aids are allowed; else not_stated. aids_text: that rule's words, else "".
 - title: the rally's name if printed, else "".
 Do not invent anything that is not printed.`;
 
@@ -164,6 +172,13 @@ function omFields(omText) {
   return { om: m.om, om_decimals: m.om_decimals, reset_odo: m.reset_odo };
 }
 
+// A number box from the reader ([left, top, right, bottom] fractions) as [x, y, w, h], or null.
+export function boxOf(b) {
+  if (!Array.isArray(b) || b.length !== 4 || !b.every((v) => Number.isFinite(v))) return null;
+  const [l, t, r, bt] = b.map((v) => Math.max(0, Math.min(1, v)));
+  return r - l > 0.002 && bt - t > 0.002 ? [l, t, r - l, bt - t] : null;
+}
+
 function bboxOf(row) {
   const top = Math.max(0, Math.min(1, row.y_top ?? 0));
   const bot = Math.max(top, Math.min(1, row.y_bottom ?? top));
@@ -195,7 +210,7 @@ export function fromRowA(row, page) {
     count: row.count > 0 ? row.count : null, cast_mph: row.cast_mph > 0 ? row.cast_mph : null,
     pause_s: amountS(row.pause), gain_s: amountS(row.gain), pause_text: empty(row.pause), gain_text: empty(row.gain),
     zone: empty(row.zone), zone_edge: empty(row.zone_edge), control: empty(row.control),
-    restart_tod: empty(row.restart_tod), src: { page, bbox: bboxOf(row) },
+    restart_tod: empty(row.restart_tod), src: { page, bbox: bboxOf(row), boxes: { om: boxOf(row.om_box), cast: boxOf(row.cast_box), amount: boxOf(row.amount_box) } },
     confidence: row.legible === false ? 0.7 : 0.98,
   });
 }
@@ -275,7 +290,7 @@ export function mergePage(dataA, dataB, page) {
 
 // The event's own rules from its GI pages: definitions, rules, standing instructions, units.
 export function buildDigest(gPages) {
-  const d = { title: '', definitions: [], rules: [], special_instructions: [], pause_units: null, timing_unit: null, start: '', pages: [], conflicts: [] };
+  const d = { title: '', definitions: [], rules: [], special_instructions: [], pause_units: null, timing_unit: null, start: '', start_place: '', first_car_out: '', car_interval_min: 0, aids: null, aids_text: '', pages: [], conflicts: [] };
   const terms = new Set();
   for (const { page, data } of gPages) {
     if (!data) continue;
@@ -293,6 +308,11 @@ export function buildDigest(gPages) {
       if (d[k] && d[k] !== v) d.conflicts.push(`${k.replace('_', ' ')}: ${d[k]} or ${v} (page ${page})`); else d[k] = v;
     }
     if (!d.start && data.start) d.start = data.start.trim();
+    if (!d.start_place && data.start_place) d.start_place = data.start_place.trim();
+    if (!d.first_car_out && data.first_car_out) d.first_car_out = data.first_car_out.trim();
+    if (!d.car_interval_min && data.car_interval_min > 0) d.car_interval_min = data.car_interval_min;
+    if (data.aids === 'banned' || (data.aids === 'allowed' && d.aids !== 'banned')) { d.aids = data.aids; if (data.aids_text) d.aids_text = data.aids_text.trim(); }
+    else if (data.aids === 'not_stated' && !d.aids) d.aids = 'not_stated';
   }
   return d;
 }

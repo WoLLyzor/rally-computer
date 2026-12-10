@@ -3,7 +3,8 @@
 // map's centre.
 
 export function decodeMap(doc) {
-  const [s, w, n, e] = doc.bbox, lat0 = (s + n) / 2, lon0 = (w + e) / 2, q = doc.q;
+  // The local projection's centre: the doc's own origin when it has one (a map that grows keeps it), else the box's.
+  const [s, w, n, e] = doc.bbox, lat0 = doc.origin?.[0] ?? (s + n) / 2, lon0 = doc.origin?.[1] ?? (w + e) / 2, q = doc.q;
   const kx = 111320 * Math.cos(lat0 * Math.PI / 180), ky = 110540;
   const toLocal = (lat, lon) => [(lon - lon0) * kx, (lat - lat0) * ky];
   const toLatLon = (x, y) => [y / ky + lat0, x / kx + lon0];

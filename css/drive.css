@@ -154,7 +154,7 @@
 .mp-speed:empty,.mp-road:empty{display:none}
 .mp-road{position:absolute;left:50%;bottom:12px;transform:translateX(-50%);background:var(--panel);opacity:.95;border:1px solid var(--line);border-radius:999px;padding:6px 18px;font-size:1.3rem;font-weight:700;white-space:nowrap;max-width:70%;overflow:hidden;text-overflow:ellipsis}
 .mp-status{position:absolute;left:16px;right:16px;top:40%;text-align:center;font-size:1.25rem;color:var(--muted)}
-.mp-attr{position:absolute;left:6px;bottom:2px;font-size:.7rem;color:var(--muted)}
+.mp-attr,.rm-attr{position:absolute;left:6px;bottom:2px;font-size:.7rem;color:var(--muted);text-decoration:none;background:color-mix(in srgb,var(--bg,#0e1217) 70%,transparent);padding:0 4px;border-radius:3px;z-index:2}
 
 @media (orientation:portrait){
   .nv-cols{grid-template-columns:1fr;grid-template-rows:minmax(0,38%) minmax(0,1fr)}

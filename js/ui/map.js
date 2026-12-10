@@ -7,22 +7,32 @@ import { decodeMap, roadKey, roadKeys, nearestRoad } from '../core/mapview.js';
 import { store } from '../app/store.js';
 
 let MAP = null, GRAPH = null, projectRoute = null, LOADING = null;   // decoded once, shared by every mount
-// The map in use: the downloaded rally area (app/osmarea.js, store 'area') when one is set and on the tablet,
-// else the built-in Ashtabula–Erie map.
+// The map in use: the route's own map (fetched for it at the import, app/mapfetch.js) when the route has one,
+// else the built-in Ashtabula–Erie map. builtin: the built-in map whatever the route has (a start inside it).
 export function loadMap(url = 'map/roads.json') {
   LOADING ??= (async () => {
-    const area = store.get('area', null);
+    const route = store.get('route', null);
     let doc = null;
-    if (area?.tiles?.length) { try { const { areaDoc } = await import('../app/osmarea.js'); doc = await areaDoc(area.tiles); } catch (e) { console.warn('area map', e); } }
+    if (route?.lock?.map === 'tiles') { try { const { loadRouteDoc } = await import('../app/tiles.js'); doc = await loadRouteDoc(route.savedAt); } catch (e) { console.warn('route map', e); } }
     if (!doc) { const r = await fetch(url); if (!r.ok) throw new Error(`map ${r.status}`); doc = await r.json(); }
     MAP = decodeMap(doc);
+    MAP.doc = { tiles: doc.tiles ?? null, sources: doc.sources ?? null, origin: doc.origin ?? null };
+    // The route's map covers its corridor's tiles only (its outline is the whole route's box).
+    if (doc.tiles) { const { tileOf, tileKey } = await import('../core/tiledoc.js'), have = new Set(doc.tiles); MAP.covers = (lat, lon) => have.has(tileKey(...tileOf(lat, lon))); }
+    for (const el of document.querySelectorAll('.mp-attr, .rm-attr')) el.textContent = MAP.attribution || '© OpenStreetMap contributors';
     // The route guess loads on its own: if it fails, the map (and the app) work without it.
     try { const rp = await import('../core/routeproj.js'); GRAPH = rp.buildGraph(MAP); projectRoute = rp.projectRoute; } catch (e) { console.warn('route guess off', e); }
     return MAP;
   })().catch((err) => { LOADING = null; throw err; });
   return LOADING;
 }
-// A new area was downloaded or cleared: the next use loads the map again.
+// The built-in map on its own (a route starting inside Ashtabula–Erie when no tiles can be fetched).
+let BUILTIN = null;
+export async function builtinMap(url = 'map/roads.json') {
+  BUILTIN ??= (async () => { const r = await fetch(url); if (!r.ok) throw new Error(`map ${r.status}`); const map = decodeMap(await r.json()); const rp = await import('../core/routeproj.js'); return { map, graph: rp.buildGraph(map) }; })().catch((e) => { BUILTIN = null; throw e; });
+  return BUILTIN;
+}
+// The route's map changed (a new lock, or more tiles on the road): the next use loads it again.
 export function resetMap() { LOADING = null; MAP = null; GRAPH = null; }
 // The offline map and its road graph (null graph if the route guess couldn't load), for the route lock.
 export async function mapGraph() { await loadMap(); return { map: MAP, graph: GRAPH }; }
@@ -45,7 +55,7 @@ export function mountMap(container) {
   const guess = h('div', { class: 'mp-guess', hidden: true });
   const root = h('div', { class: 'mp-root' }, canvas, speed, guess,
     h('div', { class: 'mp-tools' }, btn('+', 'Zoom in', () => zoom(0.7)), btn('−', 'Zoom out', () => zoom(1.45))),
-    road, status, h('div', { class: 'mp-attr' }, '© OpenStreetMap contributors'));
+    road, status, h('a', { class: 'mp-attr', href: 'https://www.openstreetmap.org/copyright', target: '_blank', rel: 'noopener' }, MAP?.attribution || '© OpenStreetMap contributors'));
   container.append(root);
   // bias: the crew's zoom on top of the automatic one; rot: the drawn heading, eased toward the car's.
   let bias = 1, mpp = null, last = null, drawnAt = 0, heading = null, rot = null, proj = null, projAt = 0, headingSavedAt = 0, lockXY = null;
@@ -99,6 +109,15 @@ export function mountMap(container) {
     raf = requestAnimationFrame(loop);
   }
 
+  // Off the route's map with signal: the roads around the car, added to the route's map (at most every 30 s).
+  let growAt = 0;
+  function growHere(fix) {
+    if (!MAP?.covers || navigator.onLine === false || Date.now() - growAt < 30000) return;
+    growAt = Date.now();
+    import('../app/mapfetch.js').then(({ growRouteMap }) => growRouteMap({ lat: fix.lat, lon: fix.lon, routeId: store.get('route', null)?.savedAt }))
+      .then((doc) => { if (doc && alive) { resetMap(); return loadMap().then(() => draw(true)); } return null; }).catch((e) => console.warn('grow map', e));
+  }
+
   function draw(force) {
     const now = performance.now();
     if (!force && now - drawnAt < 45) return;
@@ -111,8 +130,11 @@ export function mountMap(container) {
     if (!MAP) return;
     const fix = live?.lastFix;
     if (!fix) { status.hidden = false; status.textContent = 'Waiting for a GPS position…'; return; }
-    status.hidden = MAP.inside(fix.lat, fix.lon);
-    if (!status.hidden) status.textContent = store.get('area', null) ? 'Outside the downloaded map area.' : 'Outside the map area (Ashtabula to Erie). Settings → Map for the rally area.';
+    status.hidden = MAP.inside(fix.lat, fix.lon) && (!MAP.covers || MAP.covers(fix.lat, fix.lon));
+    if (!status.hidden) {
+      status.textContent = !MAP.covers ? 'Outside the built-in map (Ashtabula to Erie).' : navigator.onLine === false ? 'Off the route’s map, and no signal to get the roads here.' : 'Off the route’s map: getting the roads here…';
+      growHere(fix);
+    }
     // Heading up: the car's course while moving, the last one while stopped (north up only before the first move
     // ever), eased so the map turns smoothly.
     const v = (st?.speed_mph ?? 0) * 0.44704;

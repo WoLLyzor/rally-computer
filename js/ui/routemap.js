@@ -36,7 +36,9 @@ export function mountRouteMap(container, { lock = null, instructions = [], map =
   const pop = h('div', { class: 'rm-pop', hidden: true });
   const btn = (label, aria, fn) => h('button', { class: 'rm-btn', type: 'button', 'aria-label': aria, onclick: fn }, label);
   const root = h('div', { class: 'rm-root' }, canvas, msg, pop,
-    h('div', { class: 'rm-tools' }, btn('+', 'Zoom in', () => zoomBy(1.5)), btn('−', 'Zoom out', () => zoomBy(1 / 1.5)), btn('Fit', 'Fit the whole route', () => { touched = false; fit(); draw(); })));
+    h('div', { class: 'rm-tools' }, btn('+', 'Zoom in', () => zoomBy(1.5)), btn('−', 'Zoom out', () => zoomBy(1 / 1.5)), btn('Fit', 'Fit the whole route', () => { touched = false; fit(); draw(); })),
+    // The map's credit (OSM's licence and the tile source's), linked to OSM's copyright page.
+    h('a', { class: 'rm-attr', href: 'https://www.openstreetmap.org/copyright', target: '_blank', rel: 'noopener' }, map?.attribution || '© OpenStreetMap contributors'));
   container.appendChild(root);
 
   let pts = [], marks = [], startEnd = null;   // projected route (metres), step markers, S/F points
@@ -195,6 +197,8 @@ export function mountRouteMap(container, { lock = null, instructions = [], map =
 
   return {
     update(next) { load(next); touched = false; fit(); draw(); },   // a new lock: re-project and re-fit
+    // Show one step close up (the import's check: the line in dispute), picked as if tapped.
+    focus(n, metres = 900) { const m = marks.find((x) => x.n === n); if (!m) return false; touched = true; cx = m.p[0]; cy = m.p[1]; sc = Math.min(W, H) / metres; showPop(m); draw(); return true; },
     destroy() { dead = true; if (ro) ro.disconnect(); else window.removeEventListener('resize', resize); root.remove(); },
   };
 }

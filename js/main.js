@@ -2,10 +2,12 @@
 import { h, clear, fmtOm, actionIcon, actionSummary } from './ui/dom.js';
 import { mountScan } from './ui/scan.js';
 import { mountVerify } from './ui/verify.js';
+import { mountCheck } from './ui/check.js';
+import { briefing } from './core/briefing.js';
 import { mountSettings } from './ui/settings.js';
 import { mountDriver } from './ui/driver.js';
 import { mountNavigator } from './ui/navigator.js';
-import { mountMap, mapGraph, loadMap, resetMap } from './ui/map.js';
+import { mountMap, mapGraph, loadMap, resetMap, builtinMap } from './ui/map.js';
 import { parseText, reparse } from './core/parser.js';
 import { runChecks, computeLegs, assignSections, normalizeInstruction, fmtTod, zoneEdge } from './core/instruction.js';
 import { buildDigest } from './core/extract.js';
@@ -23,6 +25,7 @@ import { TabletGps, listenButtons } from './sensors/gps.js';
 import { RichtaListener } from './app/listen.js';
 import { GLOSSARY, HINTS } from './app/glossary.js';
 import { distWords } from './app/coach.js';
+import * as POLICY from './app/policy.js';
 
 const app = document.getElementById('app');
 const S = {
@@ -94,12 +97,12 @@ function checksFor(ins) {
   const flags = runChecks(ins, { pageRowCounts: S.route?.pageRowCounts ?? null });
   return [...(S.route?.extraFlags || []), ...flags];
 }
-function setRoute(instructions, extra = {}) {
+function setRoute(instructions, extra = {}, { lock = true } = {}) {
   const ins = instructions.map(normalizeInstruction);
   if (!ins.some((r) => r.section > 1)) assignSections(ins);
   S.route = { ...(S.route || {}), ...extra, instructions: ins, savedAt: Date.now(), lock: null };
   store.set('route', S.route);
-  scheduleLock();
+  if (lock) scheduleLock();
   if (live) {
     live.setRoute(ins, { keepPlace: !extra.source });   // a fix to one line mid-rally keeps the place
     if (live.started) saveLive();
@@ -107,48 +110,76 @@ function setRoute(instructions, extra = {}) {
 }
 
 // The route locked on the road map (core/routelock.js), worked out again whenever the instructions change: every
-// step's place (GPS), and the turns the map doesn't settle, for the crew to check. at: a GPS fix to start from
-// when the first line's words don't name the start.
+// step's place (GPS), and the turns the map doesn't settle, for the crew to check. The map is the route's own: the
+// corridor of map tiles the lock needs, fetched for it (app/mapfetch.js: OpenFreeMap, else VersaTiles) and kept on
+// the tablet; the built-in Ashtabula–Erie map only when no tiles can be had and the route starts inside it; no map
+// at all (odometer only) otherwise. at: a GPS fix to start from (Lock route here).
 let lockTimer = null;
 function scheduleLock(at = null) { clearTimeout(lockTimer); lockTimer = setTimeout(() => lockRouteNow(at).catch((e) => console.warn('route lock', e)), 400); }
-async function lockRouteNow(at = null, round = 0) {
+const GOOD_LOCK = 0.5;   // share of the turns placed with a good fit for a start to count as found
+function lockShare(lock) { const st = lock?.steps || []; return st.length ? st.filter((x) => !x.miss && !x.flag).length / st.length : 0; }
+async function lockRouteNow(at = null) {
   const ins = S.route?.instructions, savedAt = S.route?.savedAt;
-  if (!ins?.length) return;
-  const { map, graph } = await mapGraph();
-  if (!graph) return;
-  const { findStart, startsAt, lockRoute, serializeLock } = await import('./core/routelock.js');
+  if (!ins?.length) return null;
+  const { findStart, startsNear, lockRoute, serializeLock } = await import('./core/routelock.js');
   const rows = buildSchedule(ins, { startTod: 0 }).rows;
-  const fix = at ?? live?.lastFix ?? null, near = fix && map.inside(fix.lat, fix.lon) ? map.toLocal(fix.lat, fix.lon) : null;
-  const nearXY = near ? { x: near[0], y: near[1] } : null;
-  const st = findStart(graph, rows[0]?.text, nearXY) ?? findStart(graph, rows[1]?.text, nearXY);
-  const starts = st ? [st] : nearXY ? startsAt(graph, nearXY.x, nearXY.y, fix.heading ?? null) : [];
-  const lock = starts.length ? lockRoute(graph, rows, starts, { pins: S.route?.lockPins || null }) : null;
-  if (S.route?.savedAt !== savedAt) return;   // changed meanwhile: a newer lock is coming
-  S.route.lock = lock ? serializeLock(lock, rows, map) : { v: 1, at: Date.now(), error: starts.length ? 'none' : 'start' };
+  if (at) { S.route.start = { lat: at.lat, lon: at.lon, heading: at.heading ?? null, src: 'gps' }; store.set('route', S.route); }
+  const start = S.route.start ?? null, t0 = Date.now();
+  let lock = null, map = null, how = null, info = {};
+  const say = (t) => { S.status.map = t; S.view?.mapStatus?.(t); };
+  if (start) {
+    try {
+      const { lockOnTiles } = await import('./app/mapfetch.js');
+      say('Getting the map for the route…');
+      const r = await lockOnTiles({ rows, start, pins: S.route?.lockPins || null, routeId: savedAt,
+        onProgress: (p) => say(p.stage === 'fetch' ? `Getting the map: ${p.have} pieces so far, ${p.fetching} more…` : `Placing the route on the map: ${p.placed} of ${p.turns} turns…`) });
+      info = { tiles: r.tiles, rounds: r.rounds, ms: r.ms, down: r.down, failed: r.failed?.length ?? 0, sources: r.doc?.sources ?? [], kb: Math.round((r.stats?.bytes ?? 0) / 1000), cached: r.stats?.cached ?? 0 };
+      if (r.lock && r.map && lockShare(r.lock) >= GOOD_LOCK) { lock = r.lock; map = r.map; how = 'tiles'; }
+      else if (r.lock) info.weak = Math.round(lockShare(r.lock) * 100);
+    } catch (e) { console.warn('route map', e); info.error = String(e?.message || e); }
+  }
+  if (!lock) {   // no tiles (no signal, both map sources down): the built-in map, when the route starts inside it
+    const b = await builtinMap().catch(() => null);
+    if (b?.graph) {
+      const near = start && b.map.inside(start.lat, start.lon) ? b.map.toLocal(start.lat, start.lon) : null, nearXY = near ? { x: near[0], y: near[1] } : null;
+      const st = findStart(b.graph, rows[0]?.text, nearXY) ?? findStart(b.graph, rows[1]?.text, nearXY);
+      const starts = st ? [st] : nearXY ? startsNear(b.graph, nearXY.x, nearXY.y, 300, start.heading ?? null) : [];
+      const L = starts.length ? lockRoute(b.graph, rows, starts, { pins: S.route?.lockPins || null }) : null;
+      if (L && lockShare(L) >= GOOD_LOCK) { lock = L; map = b.map; how = 'builtin'; }
+    }
+  }
+  if (S.route?.savedAt !== savedAt) return null;   // changed meanwhile: a newer lock is coming
+  const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  S.route.lock = lock ? { ...serializeLock(lock, rows, map), map: how, mapInfo: info }
+    : { v: 1, at: Date.now(), error: !start ? 'start' : info.weak != null ? 'weak' : offline ? 'offline' : info.down?.length ? 'source' : 'none', mapInfo: info };
   store.set('route', S.route);
-  live?.jot('lock', { ok: !!lock, flagged: S.route.lock.flagged?.length ?? null, error: S.route.lock.error ?? null });
+  resetMap();
+  say(lock ? '' : S.status.map);
+  live?.jot('lock', { ok: !!lock, map: how, flagged: S.route.lock.flagged?.length ?? null, error: S.route.lock.error ?? null, tiles: info.tiles ?? null, kb: info.kb ?? null, down: info.down ?? null, ms: Date.now() - t0 });
   live?.setLock(S.route.lock);
   S.view?.lockInfo?.(S.route.lock);
-  if (lock && round < 2) growArea(lock, map, at, round).catch((e) => console.warn('area', e));
+  return S.route.lock;
 }
-// A downloaded area the locked route runs within 1.5 km of the edge of: the tiles beyond it, then lock again.
-async function growArea(lock, map, at, round) {
-  const area = store.get('area', null);
-  if (!area?.tiles?.length || navigator.onLine === false) return;
-  const { tileId } = await import('./core/osmroads.js'), have = new Set(area.tiles), need = new Set();
-  const pts = lock.path.pts;
-  for (let i = 0; i < pts.length; i += Math.max(1, Math.floor(pts.length / 400))) {
-    const [lat, lon] = map.toLatLon(pts[i][0], pts[i][1]);
-    for (const [da, dl] of [[0, 0], [0.0135, 0], [-0.0135, 0], [0, 0.018], [0, -0.018]]) { const t = tileId(lat + da, lon + dl); if (!have.has(t)) need.add(t); }
-  }
-  if (!need.size) return;
-  const { ensureTiles } = await import('./app/osmarea.js');
-  S.status.area = `The route runs past the downloaded area: getting ${need.size} more tiles…`;
-  await ensureTiles([...need], (d, t) => { S.status.area = `The route runs past the downloaded area: ${d} of ${t} more tiles…`; });
-  store.set('area', { ...area, tiles: [...have, ...need] });
-  S.status.area = areaText();
-  resetMap();
-  await lockRouteNow(at, round + 1);
+// Why the route has no map, in plain words, and what the app does instead.
+function mapProblem(lk) {
+  const i = lk?.mapInfo || {};
+  return ({
+    start: 'the app doesn’t know where the rally starts yet.',
+    weak: `it doesn’t fit the roads around the start (only ${i.weak ?? 0}% of the turns fit): is the start right?`,
+    offline: 'there’s no signal to get the map, and the route isn’t on the built-in map. The app follows the route by the odometer alone until it can get the map.',
+    source: 'the map servers (OpenFreeMap, then VersaTiles) didn’t answer. The app follows the route by the odometer alone; try again later.',
+    none: 'it couldn’t be followed from the start: check the first lines.',
+  })[lk?.error] ?? 'it couldn’t be worked out.';
+}
+// One GPS position (the live loop's last fix when it's running).
+function hereFix(timeout = 20000) {
+  if (live?.lastFix && Date.now() - (live.lastFix.t ?? Date.now()) < 60000) return Promise.resolve(live.lastFix);
+  return new Promise((res, rej) => {
+    if (!navigator.geolocation) { rej(new Error('This tablet gives no position.')); return; }
+    setTimeout(() => rej(new Error('No position yet: try again in the open, or type where the rally starts.')), timeout + 2000);   // a permission prompt left open
+    navigator.geolocation.getCurrentPosition((p) => res({ lat: p.coords.latitude, lon: p.coords.longitude, heading: Number.isFinite(p.coords.heading) ? p.coords.heading : null, acc: p.coords.accuracy }),
+      () => rej(new Error('No position: allow location for this app, then try again.')), { enableHighAccuracy: true, timeout, maximumAge: 30000 });
+  });
 }
 // A turn set by hand (a candidate tapped on the Verify screen) or by Claude: the lock makes it at that junction.
 function pinTurn(n, c, by, reason = null) {
@@ -195,30 +226,17 @@ async function askClaude(onStatus = () => {}) {
   store.set('route', S.route);
   await lockRouteNow();
 }
-// The rally area map: what the route lock and the Drive map use (Settings → Map for the rally area).
-function areaText() {
-  const a = store.get('area', null);
-  return a?.tiles?.length ? `Downloaded: the roads around ${a.name} (${a.tiles.length} tiles of about 11 × 8 km).` : 'Built in: Ashtabula to Erie only.';
-}
-async function downloadArea(lat, lon, name) {
-  const { areaTiles, ensureTiles } = await import('./app/osmarea.js');
-  const tiles = areaTiles(lat, lon);
-  live?.jot('area', { name, tiles: tiles.length });
-  S.status.area = `Downloading the roads around ${name}: 0 of ${tiles.length} tiles (keep this screen open)…`;
-  try {
-    await ensureTiles(tiles, (d, t) => { S.status.area = `Downloading the roads around ${name}: ${d} of ${t} tiles (keep this screen open)…`; });
-    store.set('area', { tiles, name, lat, lon, at: Date.now() });
-    resetMap(); await loadMap();
-    S.status.area = areaText();
-    if (S.route?.instructions?.length) scheduleLock();
-  } catch (e) { S.status.area = `Download stopped (${e.message || e}). Tap again to go on: tiles already down are kept.`; }
-}
 // GET ME BACK ON COURSE: the shortest roads from the car back to where it left the locked route (core/recover.js);
 // the live loop turns it into the speed that gets there on time. Planned again every 15 s while off the route.
 async function planBack() {
   const off = live?.offRoute, fix = live?.lastFix, lk = S.route?.lock;
   if (!off || !fix || !lk?.path) return;
-  const { map, graph } = await mapGraph();
+  let { map, graph } = await mapGraph();
+  // Off the route's map (it covers the route's corridor): with signal, the tiles around the car first.
+  const offMap = !graph || !map.inside(fix.lat, fix.lon) || (map.doc?.tiles && !(await import('./core/tiledoc.js')).tilesNear(fix.lat, fix.lon, 300).every((k) => map.doc.tiles.includes(k)));
+  if (offMap && lk.map === 'tiles' && navigator.onLine !== false) {
+    try { const { growRouteMap } = await import('./app/mapfetch.js'); if (await growRouteMap({ lat: fix.lat, lon: fix.lon, routeId: S.route.savedAt })) { resetMap(); ({ map, graph } = await mapGraph()); live.jot('map-grow', { lat: +fix.lat.toFixed(3), lon: +fix.lon.toFixed(3) }); } } catch (e) { console.warn('grow map', e); }
+  }
   if (!graph || !map.inside(fix.lat, fix.lon)) { live.recovery = { error: 'map', at: Date.now() }; return; }
   const { routeBack } = await import('./core/recover.js');
   const { ll, cum } = lk.path;
@@ -301,7 +319,7 @@ function showHome() {
   const legs = n ? computeLegs(S.route.instructions).length : 0;
   app.append(h('div', { class: 'home' },
     h('h1', {}, 'Rally computer'),
-    h('div', { class: 'muted' }, `Car ${S.settings.carNumber} · start ${fmtTod(clockStart())} · ${S.settings.profile === 'cloud' ? 'cloud reading' : 'reading on the tablet'} · timing in ${S.settings.timingUnit === 'cent' ? 'cents' : 'seconds'}`),
+    h('div', { class: 'muted' }, `Car ${S.settings.carNumber} · start ${fmtTod(clockStart())} · ${S.settings.reading !== 'tablet' && S.settings.apiKey ? 'Claude reads, the tablet checks' : 'reading on the tablet'} · timing in ${S.settings.timingUnit === 'cent' ? 'cents' : 'seconds'}`),
     step('1 · Read the instructions', n ? `${n} instructions in ${legs} legs` : 'Photograph or type them', 'Read', '#scan'),
     step('2 · Driver verifies', n ? `${v} of ${n} verified` : '—', 'Verify', '#verify', !n),
     step('3 · Clock', `Tap exactly as the master clock rolls over a minute · ${c}`, 'Sync now', null, false, () => { clock.syncToMinute(); store.set('clock', clock.save()); route(); }),
@@ -319,20 +337,31 @@ function step(title, sub, label, hash, disabled = false, fn = null, primary = fa
   return h('div', { class: 'step' }, h('div', {}, h('b', {}, title), h('div', { class: 'muted' }, sub)),
     h('button', { class: primary ? 'primary' : '', disabled, onclick: () => { if (fn) fn(); else location.hash = hash; } }, label));
 }
-function clockStart() { const [hh, mm, ss] = S.settings.baseStart.split(':').map(Number); return hh * 3600 + mm * 60 + (ss || 0) + 60 * S.settings.carNumber; }
+function clockStart() { const [hh, mm, ss] = S.settings.baseStart.split(':').map(Number); return hh * 3600 + mm * 60 + (ss || 0) + 60 * (S.settings.carIntervalMin || 1) * S.settings.carNumber; }
 
 function showScan() {
   app.append(topbar('Read instructions'));
   const box = h('div', {}); app.append(box);
   keepAwake();   // a sleeping screen pauses the reading
-  const reader = createReader({ settings: () => S.settings, onPage: (e) => S.view?.page?.(e) });
-  const status = () => ({
-    cloud: { tone: 'watch', text: 'Cloud reading (only with the rallymaster’s written OK): each page is read as it comes in, about $0.13 a page.' },
-    nokey: { tone: 'watch', text: 'Cloud reading is on, but there’s no API key: add it in Settings, or switch to on-tablet reading there.' },
-    tablet: { tone: 'info', text: 'On-tablet reading: each page is read on the tablet as it comes in. The first time, it downloads its reader (about 7 MB). Every row is checked on the next screen.' },
-  })[reader.mode()];
+  S.importNotes = [];
+  const readState = new Map();   // page id → 'reading' | 'done' | 'failed', for the check screen's progress line
+  const reader = createReader({ settings: () => S.settings, ctx: () => S.scanCtx || {},
+    onPage: (e) => {
+      S.view?.page?.(e);
+      if (!e) return;
+      readState.set(e.id, e.state);
+      if (S.check?.stages[0]?.state === 'run') { const done = [...readState.values()].filter((x) => x === 'done').length; checkStage('read', 'run', `${done} of ${S.check.pageCount} pages read${e.message ? ` · ${e.message}` : ''}`); }
+    },
+    onNote: (t) => { S.importNotes.push(t); if (S.check) { S.check.notes.push(t); S.view?.update?.(); } else S.view?.note?.(t); } });
+  const status = () => (reader.mode() === 'cloud'
+    ? { tone: 'info', text: 'Claude reads each page as it comes in, and the tablet reads every number again to check it. After the last page, the app gets the map for the route and checks every line.' }
+    : { tone: 'info', text: `The tablet reads each page as it comes in${reader.why() ? ` (${reader.why()})` : ''}; the first time, it fetches its reader (about 7 MB). After the last page, the app gets the map for the route and checks every line.` });
   S.view = mountScan(box, {
     status, restore: loadPages, takeShared,
+    // With the 'rallymaster-ok' policy, Claude reads at an event only with that tick; a home test always may.
+    ticks: POLICY.CLOUD_POLICY === 'rallymaster-ok' ? [['rallymasterOk', 'The rallymaster allows cloud reading'], ['homeTest', 'Home test (practice, an old packet)']] : [],
+    tickState: () => S.scanCtx || {},
+    onTick: (k, v) => { S.scanCtx = { ...(S.scanCtx || {}), [k]: v }; S.view?.refresh?.(); },
     onPagesChanged: (pages) => { S.pages = pages; savePages(pages); reader.sync(pages); },
     onPasteText: (text) => {
       const list = parseText(text);
@@ -340,20 +369,187 @@ function showScan() {
       setRoute(list, { source: 'typed', pageRowCounts: null, extraFlags: [], digest, pageKinds: null });
       location.hash = '#verify';
     },
-    onFinish: async (pages) => {
-      if (reader.mode() === 'nokey') { alert('Add your Claude API key in Settings first, or switch to on-tablet reading there.'); return; }
-      try {
-        const res = await reader.finish(pages);
-        const general = Object.values(res.pageKinds || {}).filter((k) => k === 'general').length;
-        if (!res.instructions.length) { alert(general ? 'Only general-instruction pages were read: no route instructions yet.' : 'No instructions could be read. Check the pages and try again.'); return; }
-        setRoute(res.instructions, { source: res.source, pageRowCounts: res.pageRowCounts, extraFlags: res.pageFlags, usage: res.usage, digest: res.digest, pageKinds: res.pageKinds });
-        if (res.digest?.timing_unit === 'hundredths' && S.settings.timingUnit !== 'cent'
-          && confirm('The general instructions score in hundredths of a minute. Show times in hundredths?')) { S.settings = { ...S.settings, timingUnit: 'cent' }; saveSettings(S.settings); }
-        if (res.failedPages.length && !confirm(`Page${res.failedPages.length > 1 ? 's' : ''} ${res.failedPages.join(', ')} could not be fully read. Check the ${res.instructions.length} instructions read so far? (Cancel stays here so you can retake those pages.)`)) return;
-        location.hash = '#verify';
-      } catch (e) { alert(`Reading failed: ${e.message}`); }
+    onFinish: (pages) => runImport(pages, reader).catch((e) => { console.warn('import', e); checkStage('read', 'fail', `The check stopped: ${e.message}`); }),
+  });
+}
+
+// ---------- the import's check ("show up and go") ----------
+// After Done: the reading (Claude, and the tablet's second reading of the numbers), where the rally starts, the
+// route's own map and lock, and every line's check (core/selfcheck.js); then only the lines in dispute for the
+// crew, the car number, the briefing, Ready. Each stage's time goes to the journal and to S.route.importLog, so a
+// run on the tablet measures itself.
+const msText = (ms) => { const t = Math.round(ms / 1000); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`; };
+function checkStage(key, state, text = '') { const st = S.check?.stages.find((x) => x.key === key); if (st) { st.state = state; st.text = text; } S.view?.update?.(); }
+function logImport(stage, extra = {}) {
+  const L = (S.route.importLog ||= {});
+  L[stage] = Date.now();
+  live?.jot('import', { stage, after_s: L.done ? Math.round((Date.now() - L.done) / 1000) : null, ...extra });
+  store.set('route', S.route);
+}
+
+async function runImport(pages, reader) {
+  ensureLive();
+  const tDone = Date.now(), ok = pages.filter((p) => !p.bad);
+  // The photos stay viewable after the scan screen closes (it lets its own links go).
+  S.pages = pages.map((p) => ({ ...p, url: URL.createObjectURL(p.file) }));
+  S.check = { stages: [{ key: 'read', title: 'Reading the pages', state: 'run', text: '' }, { key: 'map', title: 'The route on the map', state: 'wait', text: '' }, { key: 'check', title: 'Checking every line', state: 'wait', text: '' }],
+    notes: [...(S.importNotes || [])], disputes: [], summary: null, done: false, pageCount: ok.length };
+  live.jot('import', { stage: 'done', pages: ok.length, mode: reader.mode() });
+  location.hash = '#check';
+  const res = await reader.finish(pages);
+  if (!res.instructions.length) { checkStage('read', 'fail', 'No route instructions could be read. Go back to Read, check the pages and try again.'); return; }
+  setRoute(res.instructions, { source: res.source, pageRowCounts: res.pageRowCounts, extraFlags: res.pageFlags, usage: res.usage, digest: res.digest, pageKinds: res.pageKinds,
+    aidsBan: res.aidsBan ?? null, importLog: { done: tDone }, settled: {}, start: null, carConfirmed: false, lockPins: null }, { lock: false });
+  if (res.source !== 'cloud' && res.tabletReason) S.check.notes.push(`Read on the tablet: ${res.tabletReason}.`);
+  if (res.failedPages?.length) S.check.notes.push(`Page${res.failedPages.length > 1 ? 's' : ''} ${res.failedPages.join(', ')} couldn’t be fully read: go back to Read to retake ${res.failedPages.length > 1 ? 'them' : 'it'}, or check the lines around ${res.failedPages.length > 1 ? 'them' : 'it'} on the Verify screen.`);
+  const cost = res.usage ? POLICY.costOf(res.usage, S.settings.modelA) : null;
+  logImport('read', { lines: res.instructions.length, source: res.source, pages: ok.length, tokens_in: res.usage?.input_tokens ?? null, tokens_out: res.usage?.output_tokens ?? null, usd: cost == null ? null : +cost.toFixed(3) });
+  checkStage('read', 'done', `${res.instructions.length} lines (${res.source === 'cloud' ? 'Claude, every number read again on the tablet' : res.source === 'mixed' ? 'Claude, some pages on the tablet' : 'on the tablet'}) in ${msText(Date.now() - tDone)}${cost != null ? ` · about $${cost.toFixed(2)}` : ''}.`);
+  applyDigest(res.digest);
+  checkStage('map', 'run', 'Finding where the rally starts…');
+  S.route.start = await findRouteStart(res.digest);
+  store.set('route', S.route);
+  if (!S.route.start) {
+    S.check.start = { need: true, text: res.digest?.start_place ? `The GIs say “${res.digest.start_place}”, but it couldn’t be looked up (no signal, or the search is down).` : 'The GIs don’t say where the rally starts.' };
+    checkStage('map', 'wait', 'Waiting for the start.');
+    return;
+  }
+  await mapAndCheck();
+}
+
+// The GIs' units and times, applied without asking: hundredths, the first car's out time and the car interval.
+function applyDigest(d) {
+  if (!d) return;
+  const patch = {};
+  if (d.timing_unit === 'hundredths' && S.settings.timingUnit !== 'cent') { patch.timingUnit = 'cent'; S.check?.notes.push('The GIs score in hundredths of a minute: times are shown in hundredths.'); }
+  const m = String(d.first_car_out || '').match(/(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp]\.?[Mm]\.?)?/);
+  if (m) {
+    let hh = Number(m[1]);
+    if (m[4] && /p/i.test(m[4]) && hh < 12) hh += 12;
+    if (m[4] && /a/i.test(m[4]) && hh === 12) hh = 0;
+    const iv = d.car_interval_min > 0 ? d.car_interval_min : 1, t = hh * 3600 + Number(m[2]) * 60 + Number(m[3] || 0) - iv * 60;   // car 0's time: car 1 leaves first
+    patch.baseStart = fmtTod(((t % 86400) + 86400) % 86400); patch.carIntervalMin = iv;
+  }
+  if (Object.keys(patch).length) { S.settings = { ...S.settings, ...patch }; saveSettings(S.settings); if (live) { live.settings = S.settings; live.rebuild?.(); } }
+}
+
+// Where the rally starts: the tablet's position when it's near the GIs' start (or the GIs don't say where), else
+// the GIs' start address looked up (a home test), else null (then the crew is asked).
+async function findRouteStart(digest) {
+  const fix = await hereFix(10000).catch(() => null);
+  let place = null;
+  if (digest?.start_place) { const { findPlace } = await import('./app/geocode.js'); place = await findPlace(digest.start_place).catch(() => null); }
+  const far = (a, b) => Math.hypot((a.lat - b.lat) * 110540, (a.lon - b.lon) * 111320 * Math.cos((a.lat * Math.PI) / 180));
+  if (fix && (!place || far(fix, place) < 5000)) return { lat: fix.lat, lon: fix.lon, heading: fix.heading ?? null, src: 'gps' };
+  if (place) return { lat: place.lat, lon: place.lon, src: 'gis', name: place.name };
+  return null;
+}
+async function setStart(kind, text) {
+  try {
+    if (kind === 'here') { const f = await hereFix(); S.route.start = { lat: f.lat, lon: f.lon, heading: f.heading ?? null, src: 'gps' }; }
+    else {
+      const { findPlace } = await import('./app/geocode.js'), p = await findPlace(text);
+      if (!p) { S.check.start = { need: true, text: `Couldn’t find “${text}”. Try the town and state, or type the start as lat, lon.` }; S.view?.update?.(); return; }
+      S.route.start = { lat: p.lat, lon: p.lon, src: 'typed', name: p.name };
+    }
+    S.check.start = { need: false }; store.set('route', S.route);
+    live?.jot('start', { src: S.route.start.src });
+    await mapAndCheck();
+  } catch (e) { S.check.start = { need: true, text: e.message }; S.view?.update?.(); }
+}
+
+async function mapAndCheck() {
+  checkStage('map', 'run', 'Getting the map for the route…');
+  const t0 = Date.now(), lk = await lockRouteNow();
+  if (!lk) return;   // the route changed meanwhile: the newer lock reports itself (S.view.lockInfo)
+  logImport('map', { ok: !lk.error, map: lk.map ?? null, error: lk.error ?? null, tiles: lk.mapInfo?.tiles ?? null, kb: lk.mapInfo?.kb ?? null, sources: lk.mapInfo?.sources ?? null, s: Math.round((Date.now() - t0) / 1000) });
+  mapStage(lk);
+  await recheck();
+}
+// The map stage's line for a lock (the import's first, or a new one after a line was settled).
+function mapStage(lk) {
+  if (!S.check || !lk) return;
+  if (lk.error) {
+    checkStage('map', 'fail', `No map: ${mapProblem(lk)}`);
+    if (lk.error === 'weak' || lk.error === 'start') S.check.start = { need: true, text: `The route doesn’t fit the roads where the app looked: ${mapProblem(lk)}` };
+  } else {
+    const i = lk.mapInfo || {};
+    checkStage('map', 'done', `${lk.rows.filter((r) => r.turn).length} turns placed${lk.flagged?.length ? `, ${lk.flagged.length} to settle` : ''} (${lk.map === 'tiles' ? `${(i.sources || []).join(' + ') || 'map'}, ${i.tiles} map pieces, ${msText(i.ms ?? 0)}` : 'the built-in map'}).`);
+  }
+}
+
+// Every line's check, less what the crew has settled; the car number; the briefing.
+let checking = null;
+function recheck() { checking = (checking || Promise.resolve()).then(recheckNow, recheckNow); return checking; }
+async function recheckNow() {
+  if (!S.check || !S.route?.instructions) return;
+  checkStage('check', 'run', '');
+  const { selfCheck } = await import('./core/selfcheck.js');
+  const lk = S.route.lock;
+  let roadClassAt = null;
+  if (lk && !lk.error) {
+    const { map } = await mapGraph().catch(() => ({}));
+    if (map?.roads) {
+      const { nearestRoad } = await import('./core/mapview.js');
+      roadClassAt = (lat, lon) => { if (!map.inside(lat, lon)) return null; const [x, y] = map.toLocal(lat, lon), sn = nearestRoad(map, x, y, null, 40); return sn ? map.roads[sn.i].c : null; };
+    }
+  }
+  const res = selfCheck({ instructions: S.route.instructions, lock: lk, flags: checksFor(S.route.instructions), roadClassAt });
+  const settled = S.route.settled || {}, byN = new Map(S.route.instructions.map((r) => [r.n, r]));
+  S.check.disputes = res.disputed.map((d) => ({ ...d, reasons: d.reasons.filter((r) => !settled[`${d.n}:${r.field}`]) })).filter((d) => d.reasons.length)
+    .map((d) => ({ ...d, text: byN.get(d.n)?.text, om: byN.get(d.n)?.om, src: byN.get(d.n)?.src }));
+  S.check.summary = { ...res.summary, disputed: S.check.disputes.length };
+  S.route.checkSummary = S.check.summary; store.set('route', S.route);
+  S.check.lock = lk; S.check.done = true;
+  const out = clockStart(), iv = S.settings.carIntervalMin || 1;
+  S.check.car = { need: !S.route.carConfirmed, number: S.settings.carNumber,
+    text: `${S.route.digest?.first_car_out ? `The GIs: first car out at ${S.route.digest.first_car_out}, ${iv} minute${iv > 1 ? 's' : ''} apart. ` : 'The GIs don’t give the first car’s time: check the start time in Settings. '}Car ${S.settings.carNumber} leaves at ${fmtTod(out)}.` };
+  S.check.briefing = briefing({ instructions: S.route.instructions, digest: S.route.digest, lock: lk, checks: { summary: S.check.summary }, car: S.route.carConfirmed ? { number: S.settings.carNumber, outTod: out } : null, banned: S.route.aidsBan });
+  checkStage('check', 'done', `${res.summary.confirmed} confirmed, ${S.check.disputes.length} to check${res.summary.unchecked ? `, ${res.summary.unchecked} with nothing to check them by` : ''}.`);
+  if (!S.route.importLog?.review) logImport('review', { disputed: S.check.disputes.length, confirmed: res.summary.confirmed, unchecked: res.summary.unchecked, lines: res.summary.lines });
+}
+
+// The crew's answer to a line in dispute: the reading they chose (or the junction), and the line counts as checked.
+function settle(n, field, c) {
+  S.route.settled = { ...(S.route.settled || {}), [`${n}:${field}`]: { choice: c.label, at: Date.now() } };
+  live?.jot('settle', { n, field, choice: c.label });
+  if (c.pin) { store.set('route', S.route); pinTurn(n, c.pin, 'crew'); return; }   // the new lock rechecks
+  const patch = c.patch || {};
+  const list = S.route.instructions.map((r) => (r.n === n ? { ...r, ...patch, verified: true } : r));
+  if (Object.keys(patch).length) { setRoute(list); return; }   // the new lock rechecks
+  S.route.instructions = list; store.set('route', S.route); recheck();
+}
+
+function showCheck() {
+  app.append(topbar('Check'));
+  const box = h('div', {}); app.append(box);
+  if (!S.check) {   // opened by itself (a reload): the last import's checks again
+    if (!S.route?.instructions?.length) { box.append(h('p', { class: 'muted' }, 'Read the instructions first (Home → Read).')); return; }
+    const lk = S.route.lock;
+    S.check = { stages: [{ key: 'read', title: 'Reading the pages', state: 'done', text: `${S.route.instructions.length} lines.` },
+      { key: 'map', title: 'The route on the map', state: lk && !lk.error ? 'done' : lk ? 'fail' : 'wait', text: lk?.error ? mapProblem(lk) : '' },
+      { key: 'check', title: 'Checking every line', state: 'run', text: '' }], notes: [], disputes: [], done: false };
+    if (!S.route.start && (!lk || lk.error)) S.check.start = { need: true, text: 'The map is fetched for the route from its start.' };
+    recheck();
+  }
+  const urls = S.pages.map((p) => ({ page: p.page, url: p.url }));
+  const view = mountCheck(box, {
+    state: () => S.check, pages: urls,
+    routeMap: async (el) => { const { map } = await mapGraph().catch(() => ({ map: null })); const { mountRouteMap } = await import('./ui/routemap.js'); return mountRouteMap(el, { lock: S.route?.lock, instructions: S.route?.instructions || [], map }); },
+    actions: {
+      choose: settle, start: setStart,
+      car: (n) => {
+        if (!(n >= 0)) return;
+        S.settings = { ...S.settings, carNumber: Math.round(n) }; saveSettings(S.settings);
+        if (live) { live.settings = S.settings; live.rebuild?.(); }
+        S.route.carConfirmed = true; store.set('route', S.route); live?.jot('car', { n: Math.round(n) }); recheck();
+      },
+      brief: () => { voice.speak(S.check.briefing, { alert: false }); live?.jot('briefing', {}); },
+      ready: () => { logImport('ready', { disputed: S.check.summary?.disputed ?? null, settled: Object.keys(S.route.settled || {}).length, total_s: S.route.importLog?.done ? Math.round((Date.now() - S.route.importLog.done) / 1000) : null }); S.check = null; location.hash = '#drive'; },
+      edit: () => { location.hash = '#verify'; },
     },
   });
+  S.view = { update: () => view.update(), destroy: () => view.destroy(), lockInfo: (lk) => { if (S.check) { mapStage(lk); recheck(); } }, mapStatus: (t) => { if (t) checkStage('map', 'run', t); } };
 }
 
 function showVerify() {
@@ -362,12 +558,11 @@ function showVerify() {
   const renderLock = (lk) => {
     clear(lockBox);
     if (!lk) { lockBox.append(h('b', {}, 'Route on the map: '), 'working it out…'); return; }
-    if (lk.error === 'start') {
-      lockBox.append(h('b', {}, 'Route on the map: '), 'the start isn’t found on the tablet’s map. If the rally isn’t around Ashtabula–Erie, download its area first: Settings → Map for the rally area. At the start, tap ',
-        h('button', { onclick: () => { live?.jot('ui', { what: 'button', label: 'Lock here' }); lockRouteNow(live?.lastFix ?? null); } }, 'Lock route here'), ' (uses this tablet’s GPS position).');
+    if (lk.error) {
+      lockBox.append(h('b', {}, 'Route on the map: '), mapProblem(lk), ' At the start, tap ',
+        h('button', { onclick: () => { live?.jot('ui', { what: 'button', label: 'Lock here' }); hereFix().then((f) => lockRouteNow(f)).catch((e) => alert(e.message)); } }, 'Lock route here'), ' (uses this tablet’s GPS position).');
       return;
     }
-    if (lk.error) { lockBox.append(h('b', {}, 'Route on the map: '), 'it couldn’t be followed from the start. Check the first lines.'); return; }
     const flagged = lk.flagged || [], pins = S.route?.lockPins || {};
     lockBox.append(h('b', {}, 'Route on the map: '), `every step placed (${lk.rows.length}), turns ${lk.rows.filter((r) => r.turn).length}. `,
       flagged.length ? h('span', { class: 'flag watch' }, `${flagged.length} to settle:`) : h('span', {}, 'Every turn fits its mileage, direction and road name.'));
@@ -381,7 +576,7 @@ function showVerify() {
         ...(fixLine(f) ? [h('button', { class: 'btn-info', onclick: () => fixLine(f).apply() }, fixLine(f).label)] : [])));
     }
     if (flagged.length) {
-      const canAsk = S.settings.profile === 'cloud' && !!S.settings.apiKey;
+      const canAsk = POLICY.cloudAllowed(S.settings, S.scanCtx || {});
       const note = h('span', { class: 'muted' }, '');
       lockBox.append(canAsk ? h('div', { class: 'row' }, h('button', { class: 'btn-info', onclick: () => { live?.jot('ui', { what: 'button', label: 'Ask Claude' }); askClaude((t) => { note.textContent = t; }).catch((e) => { note.textContent = `Couldn't ask Claude: ${e.message || e}`; }); } },
         `Ask Claude to check ${flagged.length === 1 ? 'it' : `these ${flagged.length}`}`), note)
@@ -428,7 +623,6 @@ function showVerify() {
 
 function showSettings() {
   app.append(topbar('Settings'));
-  S.status.area ??= areaText();
   const box = h('div', {}); app.append(box);
   S.view = mountSettings(box, {
     settings: S.settings, status: S.status,
@@ -444,21 +638,6 @@ function showSettings() {
       connectRaceBox, connectObd: () => alert('OBD is not wired in this version (RaceBox + tablet GPS are).'),
       testVoice: () => voice.speak('In 500 yards, turn right at the T onto Smith Road. Drive 44. 3 seconds late.'),
       testMark: () => alert(`Press the Bluetooth button now; last key seen: ${S.status.lastKey || 'none'}`),
-      areaHere: () => {
-        const f = live?.lastFix;
-        if (f) { downloadArea(f.lat, f.lon, 'here'); return; }
-        S.status.area = 'Finding where the tablet is…';
-        navigator.geolocation?.getCurrentPosition((p) => downloadArea(p.coords.latitude, p.coords.longitude, 'here'), () => { S.status.area = 'No position: allow location, or type the town.'; }, { enableHighAccuracy: true, timeout: 20000 });
-      },
-      areaPlace: async (q) => {
-        if (!q?.trim()) return;
-        S.status.area = `Looking up ${q.trim()}…`;
-        const { findPlace } = await import('./app/osmarea.js');
-        const p = await findPlace(q.trim()).catch(() => null);
-        if (!p) { S.status.area = `Couldn't find ${q.trim()}. Try the town and state.`; return; }
-        downloadArea(p.lat, p.lon, q.trim());
-      },
-      areaClear: () => { store.set('area', null); resetMap(); S.status.area = areaText(); if (S.route?.instructions?.length) scheduleLock(); },
     },
   });
   S.timer = setInterval(() => S.view?.update?.({ settings: S.settings, status: { ...S.status } }), 1000);
@@ -751,7 +930,8 @@ function showHelp() {
     sec('5 · Getting the instructions into the app (as soon as you get them)', [
       [b('Scan them:'), ' Home → Read → 📷 Scan pages. The camera stays open: hold the tablet over each page and tap the big button once per page, then Done. A blurry, dark or cut-off shot asks to be taken again. Each page is read while you shoot the next. Use Wi-Fi (the hotspot): the first time, the reader downloads (about 7 MB).'],
       [b('Or bring them in:'), ' Read → Pick photos or PDF and select every page at once; or, in Gallery, My Files or Drive, select the pages and Share → Rally Computer. A PDF with real text (one the rallymaster emails) is read exactly.'],
-      [b('Who reads them:'), ' Settings → Reading profile. On the tablet: no cloud, no cost, a little slower and less sure (unsure lines go first in Verify). Cloud: Claude reads them, more accurate, about 3 minutes for 22 pages; it needs your API key and the rallymaster’s written OK.'],
+      [b('Who reads them:'), ' Claude reads each page as it comes in (it needs your API key, set once in Settings, and signal), and the tablet reads every mileage, CAST and pause again on its own to check it. With no signal, or GIs that ban phones or outside help, the tablet reads the pages by itself. About $0.10 to $0.20 a page.'],
+      [b('After Done, the app checks every line by itself:'), ' it fetches the map for the route (the roads along it, kept on the tablet), places every turn on it, and compares the two readings. You only see the lines where something disagrees, each with its photo and the map at that spot: tap the right reading. Then your car number, the spoken briefing, and Ready.'],
       [b('Or type them:'), ' Read → “Type or paste instructions”. One instruction per line, as printed: number, mileage, then the words, e.g. “12 4.35 R at T onto Smith Rd”. No mileage printed? Leave it out: “13 R onto Oak St”. Then Use this text.'],
       [b('The driver checks every line'), ' (Home → Verify) against the paper. Under each line is what it means in plain English. Fix anything that doesn’t match, then Done. Watch the CAST speeds (CAST = the average speed to drive), the mileages, and that each restart line reads “Restart…”.'],
       [b('Time table'), ' (Home): each segment’s times. A total that looks wrong (say 20 minutes for 3 miles) means a misread line: fix it. Print it if you can; it’s the paper backup.'],
@@ -803,7 +983,7 @@ function showHelp() {
       [b('Rally:'), ' car number, “Car 0 starts at”, the default speed limit, timing unit, largest time allowance, and what a Richta control does (keep “carries on”).'],
       [b('Voice:'), ' speed, which voice, Test voice.'],
       [b('Screen:'), ' colours, and Simple or All controls.'],
-      [b('Reading profile:'), ' On the tablet (photos and PDFs read on the tablet, no cloud) or Cloud (Claude reads them; only with the rallymaster’s written OK).'],
+      [b('Reading the instructions:'), ' Claude when allowed (Claude reads, the tablet checks every number) or On the tablet only (no cloud). The Claude API key is set here once and stays on the tablet.'],
       [b('Sensors:'), ' RaceBox and the tablet’s GPS. Home → Device check tests Bluetooth, location, battery and the voice.']]),
     sec('14 · Glossary: rally words', GLOSSARY.map(([t, d]) => [b(t), ` ${d}`])),
     sec('15 · Hints', HINTS.map(([t, d]) => [b(t), ` ${d}`]))));
@@ -830,7 +1010,7 @@ function route() {
   applyTheme();
   const hash = location.hash || '#home';
   live?.jot('screen', { hash });
-  ({ '#scan': showScan, '#verify': showVerify, '#settings': showSettings, '#drive': showDrive, '#log': showLog, '#paper': showPaper, '#diag': showDiag, '#help': showHelp }[hash] || showHome)();
+  ({ '#scan': showScan, '#check': showCheck, '#verify': showVerify, '#settings': showSettings, '#drive': showDrive, '#log': showLog, '#paper': showPaper, '#diag': showDiag, '#help': showHelp }[hash] || showHome)();
 }
 navigator.storage?.persist?.().catch(() => {});
 window.addEventListener('hashchange', route);

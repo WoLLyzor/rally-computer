@@ -89,5 +89,43 @@ export function readPhoto(file, { onProgress = () => {} } = {}) {
   return job;
 }
 
+// The tablet's own reading of the number boxes Claude located: a second reader for mileages, CASTs and pause or
+// gain amounts (core/selfcheck.js compares). Each box is cut from the photo with a margin, enlarged so the digits
+// are about 64 px tall, made black and white, narrowed to the digits nearest its middle (core/numread.js), and read
+// as one line of digits and decimal points only. Claude's value is never given to it.
+// items: [{ key, box: [x, y, w, h] fractions, kind: 'om' | 'cast' | 'amount' }] -> Map key -> { ok, text, value }.
+export function readNumbers(file, items) {
+  const job = chain.then(async () => {
+    const [{ cutRect, findDigits, parseNumber }, w] = await Promise.all([import('../core/numread.js'), worker()]);
+    const bmp = await createImageBitmap(file), out = new Map();
+    const c = document.createElement('canvas'), g = c.getContext('2d', { willReadFrequently: true });
+    try {
+      await w.setParameters({ tessedit_pageseg_mode: '7', tessedit_char_whitelist: '0123456789.' });
+      for (const it of items) {
+        const r = cutRect(bmp.width, bmp.height, it.box);
+        if (!r) { out.set(it.key, { ok: false, text: '' }); continue; }
+        const s = Math.max(1, Math.min(5, 64 / Math.max(8, r.digitH)));
+        c.width = Math.round(r.w * s); c.height = Math.round(r.h * s);
+        g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.imageSmoothingQuality = 'high';
+        g.drawImage(bmp, r.x, r.y, r.w, r.h, 0, 0, c.width, c.height);
+        const img = binarize(g.getImageData(0, 0, c.width, c.height), 97, 25), d = findDigits(img);
+        if (!d) { out.set(it.key, { ok: false, text: '' }); continue; }
+        const t = document.createElement('canvas'); t.width = d.w + 24; t.height = d.h + 24;
+        const tg = t.getContext('2d'); tg.fillStyle = '#fff'; tg.fillRect(0, 0, t.width, t.height);
+        g.putImageData(img, 0, 0); tg.drawImage(c, d.x, d.y, d.w, d.h, 12, 12, d.w, d.h);
+        const { data } = await w.recognize(t);
+        const p = parseNumber(data.text, it.kind);
+        out.set(it.key, data.confidence < 40 ? { ...p, ok: false } : p);
+      }
+    } finally {
+      await w.setParameters({ tessedit_pageseg_mode: '6', tessedit_char_whitelist: '' }).catch(() => {});
+      bmp.close?.(); c.width = c.height = 0;
+    }
+    return out;
+  });
+  chain = job.catch(() => {});
+  return job;
+}
+
 // Whether the reader's files can be fetched (they load on first use; no connection, no on-tablet reading yet).
 export async function ensureReader() { await worker(); return true; }

@@ -6,7 +6,6 @@ export function mountSettings(container, opts) {
   let settings = { ...(opts.settings || {}) };
   let status = { ...(opts.status || {}) };
   let showKey = false;
-  let areaQuery = '';   // the town typed for the area map, kept across the screen's redraws
   const root = h('div', { class: 'screen settings' });
   container.appendChild(root);
 
@@ -58,14 +57,13 @@ export function mountSettings(container, opts) {
     root.append(
       h('h1', null, 'Settings'),
       h('div', { class: 'panel' },
-        h('h2', null, 'Reading profile'),
-        seg('profile', [['offline', 'On the tablet'], ['cloud', 'Cloud (Claude)']]),
-        settings.profile === 'cloud' ? h('div', { class: 'flag watch', style: { marginTop: '10px' } }, "Use only with the rallymaster's written OK.") : null,
-        settings.profile === 'cloud' ? h('div', null,
-          h('label', null, 'API key'),
-          h('div', { class: 'row' }, h('div', { class: 'grow' }, key),
-            h('button', { onclick: () => { settings.apiKey = key.value; showKey = !showKey; render(); } }, showKey ? 'Hide' : 'Show')),
-          h('div', { class: 'muted', style: { fontSize: '.9rem', marginTop: '4px' } }, 'Stored only on this device.')) : null),
+        h('h2', null, 'Reading the instructions'),
+        seg('reading', [['auto', 'Claude when allowed'], ['tablet', 'On the tablet only']]),
+        h('div', { class: 'muted', style: { fontSize: '.9rem', marginTop: '6px' } }, 'Claude reads the pages when there’s a key and signal, and the tablet reads every number again to check. The tablet reads on its own when there’s no signal, or when the GIs ban phones or outside help.'),
+        h('label', null, 'Claude API key (set once)'),
+        h('div', { class: 'row' }, h('div', { class: 'grow' }, key),
+          h('button', { onclick: () => { settings.apiKey = key.value; showKey = !showKey; render(); } }, showKey ? 'Hide' : 'Show')),
+        h('div', { class: 'muted', style: { fontSize: '.9rem', marginTop: '4px' } }, 'Stored only on this device.')),
       h('div', { class: 'panel' },
         h('h2', null, 'Screen'),
         h('label', null, 'Colours'),
@@ -110,21 +108,12 @@ export function mountSettings(container, opts) {
           h('button', { class: 'btn-info', onclick: act('connectObd') }, 'Connect OBD'),
           h('button', { onclick: act('testMark') }, 'Test mark')),
         line('RaceBox', status.racebox), line('OBD', status.obd), line('GPS', status.gps), line('Last key', status.lastKey)),
-      // The roads for the route lock and the Drive map: built in for Ashtabula–Erie; anywhere else, downloaded
-      // from OpenStreetMap (best at home: it can take several minutes).
-      (() => {
-        const place = h('input', { type: 'text', placeholder: 'Town or address of the start', 'aria-label': 'Town or address', value: areaQuery });
-        place.addEventListener('input', () => { areaQuery = place.value; });
-        return h('div', { class: 'panel' },
-          h('h2', null, 'Map for the rally area'),
-          h('p', { class: 'muted' }, 'Built in: Ashtabula to Erie. For a rally anywhere else, download its roads here before the rally, at home on Wi-Fi.'),
-          h('div', { class: 'row', style: { margin: '8px 0' } },
-            h('button', { class: 'btn-info', onclick: act('areaHere') }, 'Download around here (GPS)'),
-            h('button', { onclick: act('areaClear') }, 'Use the built-in map')),
-          h('div', { class: 'row' }, h('div', { class: 'grow' }, place),
-            h('button', { class: 'btn-info', onclick: () => actions.areaPlace?.(areaQuery) }, 'Download around it')),
-          line('Map', status.area));
-      })());
+      // The map: nothing to set. Each route gets its own map at the import (the roads along it, fetched then and
+      // kept on the tablet); the built-in Ashtabula–Erie map is only the fallback with no signal.
+      h('div', { class: 'panel' },
+        h('h2', null, 'Map'),
+        h('p', { class: 'muted' }, 'Nothing to set here: when you read a rally’s instructions, the app fetches the roads along that route (OpenFreeMap, or VersaTiles if it fails) and keeps them on the tablet for the drive. With no signal, it uses the built-in Ashtabula–Erie map, or follows the route by the odometer alone.'),
+        line('Map', status.map || '—')));
   }
   render();
 

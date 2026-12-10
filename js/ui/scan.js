@@ -8,7 +8,8 @@ const KIND = { route: 'Route', general: 'Rules (GIs)', other: 'Not instructions'
 let nextId = Date.now();
 
 // opts: status() → { text, tone }; onPagesChanged(pages); onFinish(pages) → Promise; onPasteText(text);
-// restore() → Promise<saved pages>; takeShared() → Promise<File[]>.
+// restore() → Promise<saved pages>; takeShared() → Promise<File[]>; ticks: [[key, label]] shown under the status,
+// tickState() → { key: bool }, onTick(key, on) (who may read in the cloud: app/policy.js).
 export function mountScan(container, opts) {
   const { onPagesChanged = () => {}, onFinish = async () => {}, onPasteText = () => {}, status = () => ({ text: '', tone: 'info' }) } = opts;
   let pages = [];
@@ -107,13 +108,13 @@ export function mountScan(container, opts) {
           h('button', { class: 'btn-watch', 'aria-label': `Remove page ${p.page}`, onclick: () => remove(i) }, '✕'))));
   }
   // Only the status and the pages are redrawn as pages come and get read; the typed text stays put.
-  const statusEl = h('div', { class: 'badge' }), noteEl = h('div', { class: 'muted', style: { marginTop: '8px' } }), pagesBox = h('div');
+  const statusEl = h('div', { class: 'badge' }), ticksEl = h('div'), noteEl = h('div', { class: 'muted', style: { marginTop: '8px' } }), pagesBox = h('div');
   const ta = h('textarea', { class: 'mono', placeholder: 'Paste or type the route instructions, one per line', 'aria-label': 'Instructions text' });
   ta.addEventListener('input', () => { pasteText = ta.value; });
   root.append(
     h('div', { class: 'panel' },
       h('h1', null, 'Add the instruction pages'),
-      statusEl,
+      statusEl, ticksEl,
       h('div', { class: 'row', style: { marginTop: '12px' } },
         h('button', { class: 'btn-primary grow', onclick: () => scanner() }, '📷 Scan pages'),
         h('button', { class: 'grow', onclick: () => pickInput.click() }, 'Pick photos or PDF')),
@@ -134,6 +135,9 @@ export function mountScan(container, opts) {
     if (destroyed) return;
     const s = status();
     statusEl.className = `badge ${s.tone}`; statusEl.textContent = s.text;
+    const ticked = opts.tickState?.() || {};
+    clear(ticksEl).append(...(opts.ticks || []).map(([k, label]) => h('label', { class: 'row', style: { gap: '8px', marginTop: '6px' } },
+      h('input', { type: 'checkbox', checked: !!ticked[k], onchange: (e) => opts.onTick?.(k, e.target.checked) }), label)));
     noteEl.textContent = note; noteEl.hidden = !note;
     clear(pagesBox);
     if (!pages.length) return;
@@ -172,6 +176,8 @@ export function mountScan(container, opts) {
       render();
     },
     refresh: render,
+    // A message for the crew from the reader (a page read on the tablet instead, the GIs' ban).
+    note(text) { note = text; render(); },
     destroy() { destroyed = true; pages.forEach(drop); root.remove(); },
   };
 }

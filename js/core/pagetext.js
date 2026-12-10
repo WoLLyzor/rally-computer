@@ -173,7 +173,7 @@ export function assemblePages(pages, { sure = OCR_SURE } = {}) {
       if (ins.n !== null && firstPageOf.has(ins.n)) { dup.push(ins.n); continue; }
       if (ins.n !== null) firstPageOf.set(ins.n, p.page);
       const [x0, y0, x1, y1] = r.box, W = p.width || 1, Hh = p.height || 1;
-      ins.src = { page: p.page, bbox: unturn([x0 / W, y0 / Hh, (x1 - x0) / W, (y1 - y0) / Hh], p.turn || 0), ocr: Math.round(r.conf) };
+      ins.src = { page: p.page, bbox: unturn([x0 / W, y0 / Hh, (x1 - x0) / W, (y1 - y0) / Hh], p.turn || 0), ocr: Math.round(r.conf), ...(p.ocr ? {} : { exact: true }) };   // exact: a PDF's own text
       if (r.conf < sure) ins.confidence = Math.min(ins.confidence, Math.max(0.3, r.conf / 100) * 0.95);
       instructions.push(ins);
     }
